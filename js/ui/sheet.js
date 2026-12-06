@@ -7,6 +7,17 @@ const SCROLLERS = '.picker-list, .edit-sheet';
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
+// Focus rings inside sheets only once the keyboard is used (Tab): WebKit also draws
+// them for a focus set by code — showModal() on ✕, opening.js putting the focus back
+// on a pill — where nobody asked for one (css/app.css, playbook ux.md).
+const root = document.documentElement;
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Tab') root.dataset.keyboard = 'true';
+}, true);
+document.addEventListener('pointerdown', () => {
+  delete root.dataset.keyboard;
+}, true);
+
 // Pull the sheet down to close it: from its head, or from a list scrolled to the top.
 function dragToDismiss(dialog, panel, dismiss) {
   let drag = null;
@@ -94,7 +105,7 @@ export function openSheet({ title, body, onClose, tall = false }) {
     }).finished.then(() => close(), () => close());
   }
 
-  const panel = el('div', { class: 'sheet-panel' },
+  const panel = el('div', { class: 'sheet-panel', tabindex: '-1' },
     el('div', { class: 'sheet-grabber', 'aria-hidden': 'true' }),
     el('div', { class: 'sheet-head' },
       el('h2', {}, title),
@@ -117,6 +128,9 @@ export function openSheet({ title, body, onClose, tall = false }) {
   dragToDismiss(dialog, panel, dismiss);
   document.body.append(dialog);
   dialog.showModal();
+  // The focus goes to the window itself, not to ✕ (playbook ux.md); a field the body
+  // focused on purpose keeps it.
+  if (!body?.contains?.(document.activeElement)) panel.focus({ preventScroll: true });
   release = pushOverlay(dismiss);
   return { close, node: dialog };
 }

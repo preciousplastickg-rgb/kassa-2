@@ -1,21 +1,32 @@
 // Start-up and the shell: hash routes, tabs, swipes, the «+» button. Screens get
 // { view, actions, params, isCurrent } and never change location.hash themselves.
+import { DATA_REPLACED } from './app-events.js';
+import { maybeShowBackupWindow, snapshotBeforeMigration } from './backup.js';
 import { db, getSettings } from './db.js';
 import { askPersistentStorage, registerServiceWorker, showInstallGuide } from './install.js';
 import {
-  currentDepth, firstShow, goBack, hasOverlay, hasUnsavedInput, initNav, isTab, navigate, parentKey, switchTab, tabAt, tabIndex,
+  currentDepth, firstShow, goBack, hasOverlay, hasUnsavedInput, initNav, isTab, navigate, parentKey, restart, switchTab, tabAt, tabIndex,
 } from './nav.js';
+import { renderBackup } from './screens/backup.js';
+import { renderCategories, renderCategory } from './screens/dir-categories.js';
+import {
+  renderObjectsDir, renderParties, renderPeople, renderTags, renderWallets,
+} from './screens/dir-list.js';
+import { renderCurrencyRates, renderRates } from './screens/rates.js';
+import { clearStartDraft, renderStart, renderWelcome } from './screens/first-run.js';
 import { renderHome } from './screens/home.js';
 import { renderJournal } from './screens/journal.js';
 import { renderMore } from './screens/more.js';
 import { renderNewRecord } from './screens/new-record.js';
 import { renderObjects } from './screens/objects.js';
 import { renderReports } from './screens/reports.js';
-import { seedDemo } from './seed.js';
+import { renderRestore } from './screens/restore.js';
+import { applyPlusSide, applyTheme } from './theme.js';
 import { el } from './ui/dom.js';
+import { plusAction, resetPlusAction } from './ui/plus.js';
 import { attachSwipes } from './ui/swipe.js';
-import { toast } from './ui/toast.js';
-import { peek, restoreScroll, startTransition } from './ui/transition.js';
+import { dismissToast, toast } from './ui/toast.js';
+import { forgetScreens, peek, restoreScroll, startTransition } from './ui/transition.js';
 
 const ROUTES = {
   '/': { render: renderHome, nav: 'home' },
@@ -24,6 +35,19 @@ const ROUTES = {
   '/reports': { render: renderReports, nav: 'reports' },
   '/more': { render: renderMore, nav: 'more' },
   '/new': { render: renderNewRecord, nav: null, modal: true },
+  '/backup': { render: renderBackup, nav: 'more' },
+  '/restore': { render: renderRestore, nav: 'more', setup: true },
+  '/dir/wallets': { render: renderWallets, nav: 'more' },
+  '/dir/people': { render: renderPeople, nav: 'more' },
+  '/dir/parties': { render: renderParties, nav: 'more' },
+  '/dir/objects': { render: renderObjectsDir, nav: 'more' },
+  '/dir/tags': { render: renderTags, nav: 'more' },
+  '/dir/categories': { render: renderCategories, nav: 'more' },
+  '/dir/category': { render: renderCategory, nav: 'more' },
+  '/rates': { render: renderRates, nav: 'more' },
+  '/rates/currency': { render: renderCurrencyRates, nav: 'more' },
+  '/welcome': { render: renderWelcome, nav: null, setup: true, firstRun: true },
+  '/start': { render: renderStart, nav: null, setup: true, firstRun: true },
 };
 
 const view = document.getElementById('view');
@@ -37,6 +61,9 @@ let shownKey = null;
 let underlay = null;
 let underlaySide = null;
 const scrolls = new Map();
+// The first launch is finished (settings.started). Before it only the `setup` routes
+// open; after it the `firstRun` ones are gone (stage-2 plan 2.1).
+let started = false;
 
 function currentRoute() {
   const [path, query = ''] = location.hash.replace(/^#/, '').split('?');
@@ -54,8 +81,19 @@ function transitionFor(direction, from, to, offset) {
   return direction;
 }
 
+// Before the first launch every other address shows «Касса 2»; after it the first-launch
+// screens show Главная. Here, not only at start: popstate, a typed address and
+// navigate() all come through this function.
+function guardedRoute() {
+  const { path } = currentRoute();
+  const route = ROUTES[path] ?? ROUTES['/'];
+  const redirect = !started && !route.setup ? '/welcome' : started && route.firstRun ? '/' : null;
+  if (redirect) history.replaceState(history.state, '', `#${redirect}`);
+  return currentRoute();
+}
+
 function showRoute(direction = 'none', key = null, { offset = 0 } = {}) {
-  const { path, params } = currentRoute();
+  const { path, params } = guardedRoute();
   const route = ROUTES[path] ?? ROUTES['/'];
   leaveScreen?.();
   leaveScreen = null;
@@ -69,13 +107,16 @@ function showRoute(direction = 'none', key = null, { offset = 0 } = {}) {
   view.scrollTop = 0;
   actions.style.transform = '';
   actions.replaceChildren();
-  document.body.classList.toggle('focused', route.nav === null);
+  // No menu and no «+» before the first launch is finished, whatever the route.
+  document.body.classList.toggle('focused', route.nav === null || !started);
   for (const link of nav.querySelectorAll('a')) {
     const active = link.dataset.nav === route.nav;
     link.classList.toggle('active', active);
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
+  // A screen that adds something of its own sets «+» while it renders.
+  resetPlusAction();
   leaveScreen = route.render({ view, actions, params, isCurrent: () => thisVisit === visit }) ?? null;
   // Coming back to a screen puts it where it was scrolled to.
   if (direction === 'back' || direction === 'tab' || direction === 'fade') restoreScroll(view, scrolls.get(key));
@@ -131,6 +172,9 @@ attachSwipes(view, {
     const lastTab = tabAt(tabIndex(path) + 1) === null;
     // A tab opened from another screen goes back to it.
     if (isTab(path) && currentDepth() <= 1) return { back: false, prev: path !== '/', next: !lastTab };
+    // «Касса 2» and the steps at the bottom of the stack: back would lead to Главная,
+    // which is «Касса 2» again before the start.
+    if (ROUTES[path]?.firstRun && currentDepth() === 0) return { back: false, prev: false, next: false };
     return { back: true, prev: false, next: false };
   },
   commit: (kind, offset) => {
@@ -154,12 +198,37 @@ attachSwipes(view, {
   },
 });
 
-// «+» does what fits the open screen (SPEC §6); in stage 1 it opens the new record.
-// Until start() reaches the first screen there is no stack to navigate in.
+// «+» does what fits the open screen (SPEC §6): a screen's own action (a directory adds
+// its row), else the new record. Until start() reaches the first screen there is no
+// stack to navigate in; before the first launch there is nothing to add to.
 let ready = false;
 plus.addEventListener('click', (event) => {
   event.preventDefault();
-  if (ready) navigate('/new');
+  if (!ready || !started) return;
+  const run = plusAction();
+  if (run) run();
+  else navigate('/new');
+});
+
+// Restore, «Удалить все данные», demo and the end of the first launch replace the whole
+// database: the shell starts over on the path they name, with the new settings. A toast
+// of the old data goes first (its «Отменить» would write into the new database); the
+// screens show their own toast after announcing.
+async function dataReplaced(path) {
+  dismissToast();
+  forgetScreens();
+  scrolls.clear();
+  clearStartDraft();
+  const settings = await getSettings();
+  started = settings?.started === true;
+  applyTheme(settings?.theme ?? 'auto');
+  applyPlusSide(settings?.plus_side ?? 'right');
+  resetPlusAction();
+  restart(started ? path : '/welcome');
+}
+
+window.addEventListener(DATA_REPLACED, (event) => {
+  dataReplaced(event.detail?.path ?? '/').catch(showFatal);
 });
 
 function showFatal(error) {
@@ -178,10 +247,15 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 
 async function start() {
+  // A database of an older schema is copied aside before Dexie upgrades it (SPEC §10,
+  // invariant 12). A failed copy does not stop the start: it is only said in the console.
+  await snapshotBeforeMigration().catch((error) => console.error(error));
   await db.open();
-  // The preview starts on demo data (SPEC §13, stage 1): first launch comes in stage 2.
+  // No settings, or not started: the first launch (SPEC §6.5), nothing is seeded.
   const settings = await getSettings();
-  if (!settings?.started) await seedDemo();
+  started = settings?.started === true;
+  applyTheme(settings?.theme ?? 'auto');
+  applyPlusSide(settings?.plus_side ?? 'right');
   await askPersistentStorage();
   initNav({
     leave: (key) => scrolls.set(key, view.scrollTop),
@@ -190,6 +264,9 @@ async function start() {
   firstShow(null);
   ready = true;
   showInstallGuide();
+  // «Пора сделать бэкап» over the first screen, not over the install guide. It never
+  // throws and is not waited for: the worker below registers meanwhile.
+  if (started && !document.querySelector('.install-screen')) maybeShowBackupWindow();
   // The app is already on screen and works without a worker, only not offline:
   // say so instead of replacing it with the fatal screen.
   await registerServiceWorker().catch((error) => toast(`Не получилось включить работу без интернета: ${error?.message ?? error}`));

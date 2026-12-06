@@ -57,7 +57,10 @@ export function parseRate(input) {
   return parseScaled(input, 4);
 }
 
-// round_half_away(numerator / denominator), exact for any safe integers.
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+// round_half_away(numerator / denominator), exact for any safe integers. A result
+// beyond ±2^53 would become an imprecise float (invariant 1): RangeError instead.
 function divideRounded(numerator, denominator) {
   const n = BigInt(numerator);
   const d = BigInt(denominator);
@@ -65,6 +68,7 @@ function divideRounded(numerator, denominator) {
   const absN = n < 0n ? -n : n;
   const absD = d < 0n ? -d : d;
   const rounded = (absN * 2n + absD) / (absD * 2n);
+  if (rounded > MAX_SAFE) throw new RangeError('Слишком большая сумма');
   return Number(negative ? -rounded : rounded);
 }
 
@@ -114,6 +118,24 @@ export function computeRates({ currency, amount, rate = null, toCurrency = null,
   else if (!missing(toCurrency) && !exchange) toRate = ownRate ?? null;
   else if (exchange && !missing(amountKgs) && toAmount > 0) toRate = rateFromAmounts(amountKgs, toAmount);
   return { rate: ownRate ?? null, amountKgs: amountKgs ?? null, toRate };
+}
+
+// SPEC §4.1: the rate row of `currency` on `date`: the largest row.date ≤ date; among equal dates the
+// largest created_at; then the later one in the array. KGS → { currency: 'KGS', date, rate: RATE_ONE, source: 'fixed' }.
+// No row → null. Pure, does not assume any order of `rates`.
+export function rateOn(rates, currency, date) {
+  if (currency === 'KGS') return { currency: 'KGS', date, rate: RATE_ONE, source: 'fixed' };
+  let best = null;
+  for (const row of rates ?? []) {
+    if (row.currency !== currency || !(row.date <= date)) continue;
+    if (!best || row.date > best.date || (row.date === best.date && (row.created_at ?? '') >= (best.created_at ?? ''))) best = row;
+  }
+  return best;
+}
+
+// The rate shown as «последний»: the one on today (SPEC §4.1).
+export function latestRate(rates, currency, today = todayIso()) {
+  return rateOn(rates, currency, today);
 }
 
 // splitKgs(total, part, whole) = round_half_away(total × part / whole) (SPEC §4.4):

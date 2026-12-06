@@ -33,7 +33,8 @@ export function openPicker({
 
     function row(item) {
       return el('button', {
-        class: `picker-row${item.id === selectedId ? ' selected' : ''}`, type: 'button', onClick: () => sheet.close(item.id),
+        class: `picker-row${item.id === selectedId ? ' selected' : ''}`, type: 'button', 'data-testid': 'picker-row', 'data-id': item.id,
+        onClick: () => sheet.close(item.id),
       }, el('span', { class: 'picker-label' }, item.label), item.sub && el('span', { class: 'picker-sub' }, item.sub));
     }
 
@@ -72,6 +73,6 @@ export function openPicker({
 
     fill();
     if (autofocus) search.focus();
-    else sheet.node.querySelector('.icon-button').focus();
+    else sheet.node.querySelector('.sheet-panel').focus({ preventScroll: true });
   });
 }

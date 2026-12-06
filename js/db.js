@@ -3,7 +3,7 @@
 // version (invariant 12). Only indexed fields are listed in stores(); the full row
 // shapes are in docs/SPEC.md §4.
 import Dexie from '../vendor/dexie.mjs';
-import { normalizeName, normalizeParty } from './dict.js';
+import { normalizeName, normalizeParty } from './names.js';
 
 export { Dexie };
 
@@ -250,7 +250,10 @@ export function defaultDirectories({ at = nowIso() } = {}) {
     });
   }
 
-  const parties = [stamp({ name: 'Бухгалтерия', norm: normalizeParty('Бухгалтерия'), aliases: [], phone: '', note: '', archived: false })];
+  // «Бухгалтерия» is found by its code (the source «От бухгалтерии» fills it in); not an index, no schema change.
+  const parties = [stamp({
+    name: 'Бухгалтерия', norm: normalizeParty('Бухгалтерия'), aliases: [], phone: '', note: '', archived: false, code: 'accounting',
+  })];
   const objects = [stamp({
     name: 'Общее (все объекты)', norm: normalizeName('Общее (все объекты)'), status: 'active', is_general: true, note: '', position: 0,
   })];

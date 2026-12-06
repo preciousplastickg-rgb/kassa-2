@@ -11,9 +11,9 @@ export function confirmSheet({ title, amount, message, confirmLabel = 'Да, в�
         amount && el('p', { class: 'confirm-amount' }, amount),
         el('p', { class: 'confirm-text' }, message),
         el('div', { class: 'confirm-actions' },
-          el('button', { class: 'button', type: 'button', onClick: () => sheet.close(false) }, cancelLabel),
+          el('button', { class: 'button', type: 'button', 'data-action': 'confirm-cancel', onClick: () => sheet.close(false) }, cancelLabel),
           el('button', {
-            class: `button ${danger ? 'button-danger' : 'button-primary'}`, type: 'button', onClick: () => sheet.close(true),
+            class: `button ${danger ? 'button-danger' : 'button-primary'}`, type: 'button', 'data-action': 'confirm-ok', onClick: () => sheet.close(true),
           }, confirmLabel))),
     });
   });

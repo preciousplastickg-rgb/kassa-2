@@ -1,9 +1,134 @@
-// Stage 1 placeholder: the tab exists so the shell, swipes and the «+» can be checked.
+// Ещё (SPEC §6.5, stage 2 plan 2.3): directories, rates, backup, settings that apply at
+// once, «Удалить все данные» (on demo data «Начать со своими данными») and the version.
+// Items of later stages («Проверить», «Займы», «Машины», …) appear with their stage.
+import { getSettings } from '../db.js';
+import { updateSettings } from '../ledger.js';
+import { applyPlusSide, applyTheme } from '../theme.js';
 import { el } from '../ui/dom.js';
+import { badge } from '../ui/icons.js';
+import { openNameSheet } from '../ui/name-sheet.js';
+import { openOptionsSheet } from '../ui/options-sheet.js';
+import { toast } from '../ui/toast.js';
+import { APP_VERSION } from '../version.js';
+import { attempt, showError } from './dir-list.js';
+import { openErase, openLeaveDemo } from './erase.js';
 
-export function renderMore({ view }) {
+const THEMES = [
+  { value: 'auto', label: 'Авто', testid: 'theme-auto' },
+  { value: 'light', label: 'Светлая', testid: 'theme-light' },
+  { value: 'dark', label: 'Тёмная', testid: 'theme-dark' },
+];
+const SIDES = [
+  { value: 'right', label: 'Справа', testid: 'plus-right' },
+  { value: 'left', label: 'Слева', testid: 'plus-left' },
+];
+// A crescent for «Тема»: icons.js has no such glyph, the badge only swaps its path.
+const MOON = 'M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z';
+
+const labelOf = (options, value) => options.find((option) => option.value === value)?.label ?? options[0].label;
+
+function lead([name, tone, path = null]) {
+  const node = badge(name, tone);
+  if (path) node.querySelector('path').setAttribute('d', path);
+  return node;
+}
+
+function menu(title, rows) {
+  return el('section', { class: 'card' },
+    title && el('div', { class: 'card-head' }, el('h2', {}, title)),
+    el('ul', { class: 'rows' }, rows));
+}
+
+function link(label, href, testid, icon) {
+  return el('li', {}, el('a', {
+    class: 'row row-compact row-button menu-row chevron', href, 'data-testid': testid,
+  }, lead(icon), el('span', { class: 'row-title' }, label)));
+}
+
+function action(label, testid, icon, onClick, { value = null, danger = false } = {}) {
+  return el('li', {}, el('button', {
+    class: `row row-compact row-button menu-row${value ? ' chevron' : ''}${danger ? ' danger-text' : ''}`,
+    type: 'button',
+    'data-testid': testid,
+    onClick,
+  }, lead(icon), el('span', { class: 'row-title' }, label), value));
+}
+
+export function renderMore({ view, isCurrent }) {
+  let settings = null;
+  const company = el('span', { class: 'row-value', 'data-testid': 'row-value' });
+  const theme = el('span', { class: 'row-value', 'data-testid': 'row-value' });
+  const side = el('span', { class: 'row-value', 'data-testid': 'row-value' });
+  const danger = el('div', { class: 'more-danger', hidden: true });
+
+  // Values and the danger row appear once the settings are read (a few ms): no
+  // «не указана» flashing before the company name.
+  function show() {
+    if (!settings) return;
+    company.textContent = settings.company || 'не указана';
+    company.classList.toggle('empty', !settings.company);
+    theme.textContent = labelOf(THEMES, settings.theme ?? 'auto');
+    side.textContent = labelOf(SIDES, settings.plus_side ?? 'right');
+    danger.replaceChildren(settings.is_demo
+      ? menu(null, [action('Начать со своими данными', 'more-leave-demo', ['play', 'red'], () => attempt(openLeaveDemo), { danger: true })])
+      : menu(null, [action('Удалить все данные', 'more-erase', ['trash', 'red'], () => attempt(openErase), { danger: true })]));
+    danger.hidden = false;
+  }
+
+  async function save(changes) {
+    settings = await updateSettings(changes);
+    if (isCurrent()) show();
+  }
+
+  const editCompany = () => attempt(async () => {
+    const before = settings?.company ?? '';
+    const value = await openNameSheet({
+      title: 'Компания', value: before, placeholder: 'Название компании', maxLength: 80, allowEmpty: true,
+    });
+    if (value === undefined || value === before) return;
+    await save({ company: value });
+    toast('Сохранено');
+  });
+
+  const editTheme = () => attempt(async () => {
+    const value = await openOptionsSheet({ title: 'Тема', options: THEMES, value: settings?.theme ?? 'auto' });
+    if (value === undefined || value === (settings?.theme ?? 'auto')) return;
+    await save({ theme: value });
+    applyTheme(value);
+  });
+
+  const editSide = () => attempt(async () => {
+    const value = await openOptionsSheet({ title: 'Кнопка «+»', options: SIDES, value: settings?.plus_side ?? 'right' });
+    if (value === undefined || value === (settings?.plus_side ?? 'right')) return;
+    await save({ plus_side: value });
+    applyPlusSide(value);
+  });
+
   view.replaceChildren(
     el('header', { class: 'page-head' }, el('h1', {}, 'Ещё')),
-    el('p', { class: 'stub-note', 'data-testid': 'stage-note' }, 'Справочники, бэкап и настройки — этап 2.'),
+    menu('Справочники', [
+      link('Кошельки', '#/dir/wallets', 'more-wallets', ['wallet', 'blue']),
+      link('Люди', '#/dir/people', 'more-people', ['person', 'indigo']),
+      link('Кто', '#/dir/parties', 'more-parties', ['people', 'teal']),
+      link('Объекты', '#/dir/objects', 'more-objects', ['building', 'orange']),
+      link('Категории', '#/dir/categories?kind=out', 'more-categories', ['list', 'purple']),
+      link('Метки', '#/dir/tags', 'more-tags', ['tag', 'brown']),
+    ]),
+    menu(null, [link('Курсы', '#/rates', 'more-rates', ['rate', 'green'])]),
+    menu(null, [link('Бэкап и восстановление', '#/backup', 'more-backup', ['backup', 'blue'])]),
+    menu('Настройки', [
+      action('Компания', 'more-company', ['briefcase', 'gray'], editCompany, { value: company }),
+      action('Тема', 'more-theme', ['list', 'gray', MOON], editTheme, { value: theme }),
+      action('Кнопка «+»', 'more-plus-side', ['plus', 'green'], editSide, { value: side }),
+    ]),
+    danger,
+    el('p', { class: 'version more-version' }, `Версия ${APP_VERSION}`),
   );
+  show();
+
+  getSettings().then((row) => {
+    if (!isCurrent()) return;
+    settings = row ?? null;
+    show();
+  }).catch(showError);
 }

@@ -1,0 +1,34 @@
+/* Shared input sheets: the number typed with the app keypad and the name sheet.
+   The date sheet reuses .nr-date-* of form.css. Colours only via tokens. */
+
+.number-sheet { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; }
+
+.number-value {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  min-height: 56px;
+  padding: 4px 0;
+  font-size: 40px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -.01em;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.number-value.size-m { font-size: 32px; }
+.number-value.size-s { font-size: 26px; }
+.number-value.empty .number-digits { color: var(--ink-3); }
+.number-affix { font-size: 22px; font-weight: 600; color: var(--ink-2); }
+.number-note { font-size: 13px; color: var(--ink-2); text-align: center; }
+.number-sheet .keypad { margin: 0 -2px; }
+.number-save, .name-save { width: 100%; min-height: 50px; font-size: 17px; }
+
+.name-sheet { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+.name-sheet .input { font-size: 16px; }
+.name-similar { min-height: 18px; font-size: 13px; line-height: 18px; color: var(--ink-2); overflow-wrap: anywhere; }
+.name-similar.error { color: var(--danger); font-weight: 500; }

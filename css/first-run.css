@@ -1,0 +1,144 @@
+/* First launch (SPEC §6.5, stage 2): the welcome screen, the three steps and the
+   «Начальный остаток» sheet (js/ui/opening.js). Tokens of css/app.css only, light and
+   dark; every control is at least 44 px high. */
+
+/* «Касса 2» — Начать · Восстановить из бэкапа · Посмотреть демо */
+.fr-welcome { gap: 8px; }
+.fr-welcome-actions { display: flex; flex-direction: column; gap: 10px; }
+.fr-welcome-actions .button { width: 100%; min-height: 52px; font-size: 17px; }
+
+/* Steps */
+.fr-content { display: flex; flex-direction: column; gap: 12px; }
+.fr-step-no { margin-top: -8px; text-align: center; font-size: 13px; color: var(--ink-2); }
+.fr-text { color: var(--ink-2); font-size: 15px; padding: 0 4px; }
+
+.fr-date {
+  align-self: flex-start;
+  min-height: var(--tap);
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px 0 14px;
+  border-radius: 22px;
+  background: var(--surface);
+  font-size: 15px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.fr-date-value { color: var(--accent); font-weight: 600; }
+.fr-date.past { background: var(--accent-soft); }
+.fr-date .fr-chevron { width: 14px; height: 14px; flex: none; transform: rotate(90deg); fill: none; stroke: var(--accent); stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.fr-date:active { opacity: .6; }
+
+.fr-list { background: var(--surface); border-radius: var(--radius); }
+.fr-row { display: flex; align-items: stretch; min-height: 56px; border-top: 1px solid var(--line); }
+.fr-list > .fr-row:first-child { border-top: 0; }
+
+.fr-check { flex: none; width: 52px; min-height: var(--tap); display: grid; place-items: center; }
+.fr-check-box {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--ink-3);
+  display: grid;
+  place-items: center;
+  color: var(--accent-ink);
+}
+.fr-check-box svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; visibility: hidden; }
+.fr-check[aria-checked="true"] .fr-check-box { background: var(--accent); border-color: var(--accent); }
+.fr-check[aria-checked="true"] .fr-check-box svg { visibility: visible; }
+
+.fr-row-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  padding: 8px 12px 8px 0;
+  text-align: left;
+}
+.fr-row > .fr-row-body:first-child { padding-left: 14px; }
+button.fr-row-body:active { background: var(--accent-soft); }
+.fr-row-name { font-weight: 500; overflow-wrap: anywhere; }
+.fr-row-sub { font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.fr-row-warn { font-size: 13px; font-weight: 600; color: var(--warn-ink); }
+.fr-row.off .fr-row-name { color: var(--ink-2); }
+.fr-row.off .fr-row-sub { color: var(--ink-2); }
+.fr-remove { align-self: center; margin-right: 2px; }
+
+.fr-add {
+  width: 100%;
+  min-height: 52px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  color: var(--accent);
+  font-weight: 600;
+  text-align: left;
+}
+.fr-add:active { background: var(--accent-soft); }
+
+/* «Начальный остаток · Наличные» */
+.op-sheet { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+.op-lines { flex: 1; min-height: 0; margin: 0 -16px; padding: 0 16px 8px; overscroll-behavior: contain; }
+
+.op-line { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 2px 14px 12px; background: var(--surface); border-radius: var(--radius); }
+.op-line-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: var(--tap); }
+.op-currency { font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.op-remove { margin-right: -12px; }
+
+.op-amount {
+  width: 100%;
+  min-height: 52px;
+  padding: 4px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  text-align: left;
+  font-size: 26px;
+  line-height: 1.2;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.op-amount.size-m { font-size: 22px; }
+.op-amount.size-s { font-size: 18px; }
+.op-amount.empty { color: var(--ink-3); font-weight: 500; }
+.op-amount:active { opacity: .7; }
+
+/* app.css later sets .segment to 40 px; a sign is tapped often, so it keeps 44. */
+.op-signs .segment { min-height: var(--tap); padding: 0 6px; }
+
+.op-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.op-pill {
+  min-height: var(--tap);
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 14px;
+  border-radius: 22px;
+  background: var(--surface-2);
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+.op-pill-icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.op-date.typed { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.op-pill.warn { background: var(--warn-soft); color: var(--warn-ink); font-weight: 600; }
+.op-pill:active { opacity: .6; }
+
+.op-empty { color: var(--ink-2); padding: 8px 4px 0; }
+.op-add { flex: none; display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.op-add-label { font-size: 13px; color: var(--ink-2); padding: 0 4px; }
+.op-add-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.op-add-chip { min-width: 60px; font-weight: 600; color: var(--accent); }
+.op-add-chip:active { background: var(--accent-soft); }
+
+.op-foot { flex: none; display: flex; flex-direction: column; gap: 8px; }
+.op-foot .button { width: 100%; min-height: 50px; font-size: 17px; }
+.op-hint { font-size: 13px; font-weight: 600; color: var(--warn-ink); text-align: center; }
+.op-hint[hidden] { display: none; }

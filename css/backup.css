@@ -1,0 +1,72 @@
+/* Backup, restore, «Удалить все данные», the home banner and the toast action
+   (SPEC §10, stage 2). Tokens of css/app.css only, light and dark. */
+
+/* Toast with an action: «Переименовано · Отменить» (js/ui/toast.js). */
+.toast.has-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  padding: 2px 4px 2px 14px;
+}
+
+.toast-text { min-width: 0; overflow-wrap: anywhere; }
+
+.toast-action {
+  flex: none;
+  min-height: var(--tap);
+  min-width: var(--tap);
+  padding: 0 12px;
+  border-radius: 10px;
+  color: var(--tone-green);
+  font-weight: 700;
+}
+
+.toast-action:active { opacity: .6; }
+
+/* With the menu shown the toast sits above «+» (it covers 66–122 px above the
+   safe area): a tap meant for «+» never lands on «Отменить». */
+body:not(.focused) > .toast { bottom: calc(env(safe-area-inset-bottom) + 132px); }
+
+/* Over an open sheet the toast lives in its dialog, above the sheet. */
+.sheet .toast { top: calc(env(safe-area-inset-top) + 12px); bottom: auto; }
+
+/* Главная */
+.page-sub { color: var(--ink-2); font-size: 15px; margin-top: 2px; overflow-wrap: anywhere; }
+.banner > p { flex: 1; min-width: 0; padding: 10px 0; }
+.banner-action:disabled { opacity: .6; }
+
+/* Бэкап и восстановление */
+.card > .backup-last, .card > .link-row:first-child { border-top: 0; }
+.link-row { min-height: 52px; }
+.link-row:active { opacity: .6; }
+.link-chevron {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.backup-note { font-size: 14px; }
+
+.restore-pick { position: relative; overflow: hidden; }
+.restore-result { display: flex; flex-direction: column; gap: 12px; }
+.restore-result:empty { display: none; }
+/* Scrolled into view above «+» and the menu. */
+.restore-result > .button { scroll-margin-bottom: 96px; }
+.summary-company { white-space: normal; overflow-wrap: anywhere; text-align: right; min-width: 0; }
+.summary-demo { padding: 0 0 12px; font-weight: 600; color: var(--warn-ink); }
+
+/* «Пора сделать бэкап» */
+.backup-window { display: flex; flex-direction: column; gap: 8px; padding-bottom: 4px; }
+.backup-window-actions { display: grid; gap: 8px; margin-top: 12px; }
+
+/* «Удалить все данные?» */
+.erase { display: flex; flex-direction: column; gap: 8px; padding-bottom: 4px; }
+.erase-label { margin-top: 8px; }
+.erase-input { font-weight: 600; letter-spacing: .04em; }
+.erase .button-danger { margin-top: 8px; }

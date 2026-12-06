@@ -12,14 +12,14 @@ import { PURPOSE_CODES, SERVICE_CATEGORY_CODES, db } from '../db.js';
 import { shortName } from '../dict.js';
 import {
   CURRENCIES, RATE_ONE, addDays, amountInWords, computeRates, currencyInfo, daysBetween, formatDate, formatMoney, formatRate, parseAmount,
-  parseRate, todayIso,
+  parseRate, rateOn, todayIso,
 } from '../money.js';
+import { openDateSheet as pickDate } from '../ui/date-sheet.js';
 import { chip, chipGroup, fitRows, groupAction, moreChip } from '../ui/chips.js';
 import { el } from '../ui/dom.js';
 import { backButton } from '../ui/form.js';
 import { createKeypad, displayTyped, pressKey } from '../ui/keypad.js';
 import { openPicker } from '../ui/picker.js';
-import { openSheet } from '../ui/sheet.js';
 import { toast } from '../ui/toast.js';
 
 const KINDS = [
@@ -240,14 +240,17 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function purpose(id) { return refs?.purposeById.get(id) ?? created.purposes.find((row) => row.id === id) ?? null; }
   function tag(id) { return refs?.tagById.get(id) ?? created.tags.find((row) => row.id === id) ?? null; }
   function usable(id) { return Boolean(id && refs?.wallets.some((row) => row.id === id)); }
+  // Stage 2 archives rows and finishes objects: chips built from past records skip them
+  // (they stay reachable through «Ещё…»).
+  function offeredParty(id) { return Boolean(id) && !party(id)?.archived; }
+  function offeredCombo(record) {
+    return !party(record.party_id)?.archived && !purpose(record.purpose_id)?.archived && !category(record.category_id)?.archived
+      && object(record.object_id)?.status !== 'done';
+  }
 
   // The rate of a currency on a date: the latest date ≤ d, then the latest entered (SPEC §4.1).
   function rateRowOn(currency, date) {
-    let best = null;
-    for (const row of refs?.rates ?? []) {
-      if (row.currency === currency && row.date <= date) best = row;
-    }
-    return best;
+    return rateOn(refs?.rates ?? [], currency, date);
   }
 
   function lastWallet(records, field = 'wallet_id') {
@@ -419,7 +422,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
     state.object_id = null;
     state.purpose_id = null;
     if (source !== BOSS_SOURCE && category(source)?.code === 'accounting') {
-      state.party_id = refs.parties.find((row) => row.norm === 'бухгалтерия')?.id ?? null;
+      // By code; the stage-1 preview database has «Бухгалтерия» without one, so the norm stays a fallback.
+      const accounting = refs.parties.find((row) => row.code === 'accounting') ?? refs.parties.find((row) => row.norm === 'бухгалтерия');
+      state.party_id = accounting?.id ?? null;
     }
   }
 
@@ -545,46 +550,13 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function openDateSheet() {
-    const yesterday = addDays(today, -1);
-    const other = state.date !== today && state.date !== yesterday;
-    const input = el('input', {
-      class: 'date-input',
-      type: 'date',
-      max: today,
-      value: state.date,
-      'aria-label': 'Другая дата',
-      'data-testid': 'date-input',
-      onClick: () => {
-        try { input.showPicker?.(); } catch { /* iOS opens its wheel by itself */ }
-      },
-      onChange: () => {
-        const value = input.value;
-        if (!value) return;
-        // Any past date, never a future one (SPEC §6.2, §7.2).
-        if (value > today) {
-          toast('Будущую дату выбрать нельзя');
-          input.value = state.date;
-          return;
-        }
-        sheet.close(value);
-      },
-    });
-    const option = (value, label) => el('button', {
-      class: `nr-date-option${state.date === value ? ' selected' : ''}`, type: 'button', onClick: () => sheet.close(value),
-    }, el('span', { class: 'nr-date-label' }, label), el('span', { class: 'nr-date-value' }, formatDate(value)));
-    const sheet = openSheet({
+    pickDate({
       title: 'Дата записи',
-      onClose: (value) => {
-        if (value) setDate(value);
-      },
-      body: el('div', { class: 'nr-date-options' },
-        option(today, 'Сегодня'),
-        option(yesterday, 'Вчера'),
-        el('label', { class: `nr-date-option nr-date-other${other ? ' selected' : ''}` },
-          el('span', { class: 'nr-date-label' }, 'Другая дата'),
-          el('span', { class: 'nr-date-value' }, other ? formatDate(state.date) : 'любая прошлая'),
-          input),
-        el('p', { class: 'nr-date-note' }, 'Записи задним числом вводятся здесь же, курс берётся на дату записи.')),
+      value: state.date,
+      today,
+      note: 'Записи задним числом вводятся здесь же, курс берётся на дату записи.',
+    }).then((value) => {
+      if (value) setDate(value);
     });
   }
 
@@ -756,7 +728,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
       return null;
     }, CURRENCIES.length);
     const codes = ['KGS', ...used.filter((code) => code !== 'KGS')].slice(0, CURRENCY_CHIPS);
-    if (!codes.includes(state[field])) codes[codes.length - 1] = state[field];
+    // A wallet with no history has only сом: add the chosen currency, never replace сом.
+    if (!codes.includes(state[field])) {
+      if (codes.length < CURRENCY_CHIPS) codes.push(state[field]);
+      else codes[codes.length - 1] = state[field];
+    }
     return [
       ...codes.map((code) => chip({
         label: symbolOf(code),
@@ -843,7 +819,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function quickOut() {
-    const combos = frequentKeys(refs.expenses, (row) => `${row.party_id}|${row.object_id}|${row.car_id}|${row.purpose_id}|${row.category_id}`,
+    const combos = frequentKeys(refs.expenses.filter(offeredCombo), (row) => `${row.party_id}|${row.object_id}|${row.car_id}|${row.purpose_id}|${row.category_id}`,
       RECENT_CHIPS, refs.cutoff);
     const recent = combos.map(({ record }) => {
       const who = party(record.party_id);
@@ -862,7 +838,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       });
     });
     const shownParties = new Set(combos.map(({ record }) => record.party_id));
-    const whoIds = recentKeys(refs.expenses, (row) => (row.party_id && !shownParties.has(row.party_id) ? row.party_id : null), WHO_CHIPS);
+    const whoIds = recentKeys(refs.expenses, (row) => (offeredParty(row.party_id) && !shownParties.has(row.party_id) ? row.party_id : null), WHO_CHIPS);
     if (state.party_id && !whoIds.includes(state.party_id) && !shownParties.has(state.party_id)) whoIds.unshift(state.party_id);
     const who = whoIds.slice(0, WHO_CHIPS).map((id) => chip({
       label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
@@ -895,9 +871,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
       groups.push(el('p', { class: 'nr-line' }, `Из кошелька «${refs.boss.name}» в «${wallet(state.wallet_id)?.name ?? '…'}», запишется в «Должны шефу».`));
     } else if (source && source.code !== 'accounting') {
       let ids;
-      if (source.code === 'loan') ids = recentKeys(refs.loans.slice().reverse(), (row) => row.party_id, WHO_CHIPS);
-      else if (source.code === 'supplier_refund') ids = recentKeys(refs.expenses, (row) => (category(row.category_id)?.party_required ? row.party_id : null), WHO_CHIPS);
-      else ids = recentKeys(refs.incomes.filter((row) => row.category_id === source.id), (row) => row.party_id, WHO_CHIPS);
+      const offered = (id) => (offeredParty(id) ? id : null);
+      if (source.code === 'loan') ids = recentKeys(refs.loans.slice().reverse(), (row) => offered(row.party_id), WHO_CHIPS);
+      else if (source.code === 'supplier_refund') ids = recentKeys(refs.expenses, (row) => (category(row.category_id)?.party_required ? offered(row.party_id) : null), WHO_CHIPS);
+      else ids = recentKeys(refs.incomes.filter((row) => row.category_id === source.id), (row) => offered(row.party_id), WHO_CHIPS);
       if (state.party_id && !ids.includes(state.party_id)) ids.unshift(state.party_id);
       const who = ids.slice(0, WHO_CHIPS).map((id) => chip({
         label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
@@ -927,7 +904,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function quickMove() {
-    const keys = recentKeys(refs.moves, (row) => `${row.wallet_id}|${row.currency}|${row.to_wallet_id}|${row.to_currency}`, PAIR_CHIPS);
+    const keys = recentKeys(refs.moves.filter((row) => usable(row.wallet_id) && usable(row.to_wallet_id)),
+      (row) => `${row.wallet_id}|${row.currency}|${row.to_wallet_id}|${row.to_currency}`, PAIR_CHIPS);
     const pairs = keys.map((key) => {
       const [from, currency, to, toCurrency] = key.split('|');
       const fromName = wallet(from)?.name ?? '?';

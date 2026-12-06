@@ -3,7 +3,7 @@
 // Several apps share the github.io origin (1.7.x, the preview, later 2.0.0), so the
 // cache carries the folder it serves and a worker deletes only its own old caches
 // (SPEC §3, CLAUDE.md invariant 13).
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const FOLDER = new URL(self.registration.scope).pathname.split('/').filter(Boolean).pop() ?? 'root';
 const PREFIX = `kassa2-${FOLDER}-`;
 const CACHE = `${PREFIX}${VERSION}`;
@@ -23,6 +23,31 @@ const PRECACHE = [
   'js/dict.js',
   'js/install.js',
   'js/money.js',
+  'js/names.js',
+  'js/theme.js',
+  'js/ui/plus.js',
+  'js/ledger.js',
+  'js/settings-rules.js',
+  'js/start.js',
+  'js/ui/date-sheet.js',
+  'js/ui/number-sheet.js',
+  'js/ui/name-sheet.js',
+  'js/ui/options-sheet.js',
+  'js/screens/dir-list.js',
+  'js/screens/dir-categories.js',
+  'js/screens/rates.js',
+  'css/dirs.css',
+  'css/inputs.css',
+  'js/backup.js',
+  'js/app-events.js',
+  'js/screens/backup.js',
+  'js/screens/restore.js',
+  'js/screens/erase.js',
+  'css/backup.css',
+  'js/start-draft.js',
+  'js/ui/opening.js',
+  'css/first-run.css',
+  'js/screens/first-run.js',
   'js/nav.js',
   'js/seed.js',
   'js/version.js',

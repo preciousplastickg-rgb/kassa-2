@@ -569,6 +569,11 @@ li + li > .stale { border-top: 0; }
   animation: sheet-in .26s cubic-bezier(.2, .8, .2, 1);
 }
 
+/* The panel takes the focus when it opens (sheet.js): no ring around the whole window,
+   and none on a control focused by code until the keyboard is used. */
+.sheet-panel:focus { outline: none; }
+html:not([data-keyboard]) .sheet-panel :focus-visible { outline: none; }
+
 @keyframes sheet-in { from { transform: translateY(100%); } }
 @media (prefers-reduced-motion: reduce) { .sheet-panel, .sheet::backdrop { animation: none; } }
 
@@ -1108,3 +1113,76 @@ button.bar-row[aria-expanded="true"] .bar-label { font-weight: 600; }
 .focused #plus { display: none; }
 /* The last row scrolls out from under «+» (it covers 16–72 px above the menu). */
 body:not(.focused) #view { padding-bottom: 88px; }
+
+/* ==== Theme chosen in Ещё → Тема (SPEC §6.5) ====
+   <html data-theme="light|dark"> set by the early script of index.html and js/theme.js
+   overrides the phone's setting. Copies of every colour token of the :root blocks
+   above (light) and of the prefers-color-scheme: dark blocks (dark); 0,2,0 beats the
+   media :root. tests/design.test.js keeps them equal. */
+:root[data-theme="light"] {
+  --bg: #f2f2f7;
+  --surface: #ffffff;
+  --surface-2: #e9e9ee;
+  --ink: #1c1c1e;
+  --ink-2: #6c6c70;
+  --ink-3: #aeaeb2;
+  --line: rgb(60 60 67 / .16);
+  --accent: #0b7a5c;
+  --accent-ink: #ffffff;
+  --accent-soft: rgb(11 122 92 / .12);
+  --danger: #d70015;
+  --danger-soft: rgb(215 0 21 / .1);
+  --warn-soft: #fff4d6;
+  --warn-ink: #7a5200;
+  --toast-bg: rgb(28 28 30 / .92);
+  --toast-ink: #ffffff;
+  --on-color: #ffffff;
+  --grabber: #cfccc4;
+  --transfer: #0a84ff;
+  --transfer-soft: rgb(10 132 255 / .13);
+  --tone-blue: #0a84ff;
+  --tone-green: #30b158;
+  --tone-orange: #ff9500;
+  --tone-red: #ff3b30;
+  --tone-purple: #af52de;
+  --tone-teal: #30a2b9;
+  --tone-indigo: #5e5ce6;
+  --tone-gray: #8e8e93;
+  --tone-brown: #a2845e;
+  --viewer-bg: #000000;
+  --viewer-ink: #ffffff;
+  --owe: #eb6834;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #000000;
+  --surface: #1c1c1e;
+  --surface-2: #2c2c2e;
+  --ink: #f2f2f7;
+  --ink-2: #98989f;
+  --ink-3: #636366;
+  --line: rgb(84 84 88 / .55);
+  --accent: #32c48f;
+  --accent-ink: #002116;
+  --accent-soft: rgb(50 196 143 / .16);
+  --danger: #ff453a;
+  --danger-soft: rgb(255 69 58 / .16);
+  --warn-soft: #3a2d0c;
+  --warn-ink: #ffd60a;
+  --toast-bg: rgb(58 58 60 / .96);
+  --grabber: #5a5a5e;
+  --transfer: #409cff;
+  --transfer-soft: rgb(64 156 255 / .18);
+  --tone-blue: #0a84ff;
+  --tone-green: #30d158;
+  --tone-orange: #ff9f0a;
+  --tone-red: #ff453a;
+  --tone-purple: #bf5af2;
+  --tone-teal: #40c8e0;
+  --tone-indigo: #5e5ce6;
+  --tone-gray: #8e8e93;
+  --tone-brown: #ac8e68;
+  --owe: #d95926;
+  color-scheme: dark;
+}
