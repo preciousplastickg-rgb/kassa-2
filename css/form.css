@@ -1,0 +1,280 @@
+/* New record form (SPEC §6.2), reference look of docs/design/. Same family as the
+   1.7.0 expense form: iOS grouped lists, tokens of css/app.css only, light and dark. */
+
+:root {
+  --key-h: 46px;         /* keypad key; never below 44 */
+  --key-gap: 6px;
+  --chip-h: 40px;        /* visual height; ::before widens the tap zone to 48 */
+  --two-h: 48px;         /* a two-line chip (Недавние, pairs) */
+  --seg-h: 40px;
+  --save-h: 50px;
+  --amount-size: 40px;
+  --nr-gap: 12px;
+}
+
+/* Short screens, and the installed app on a notched iPhone (its safe areas take
+   about 80 px of 844): the kind's chips must stay visible over the keypad. Every
+   tap zone is still ≥ 44. */
+@media (max-height: 800px), (display-mode: standalone) and (max-height: 900px) {
+  :root { --key-h: 44px; --key-gap: 5px; --two-h: 46px; --seg-h: 36px; --save-h: 46px; --amount-size: 34px; --nr-gap: 8px; }
+}
+
+.focused #view:has(.nr-head) { gap: var(--nr-gap); }
+
+/* Header: ✕ · «Оплачено | В долг» · date, then the four kinds. */
+.nr-head { display: flex; flex-direction: column; gap: 8px; }
+.nr-top { display: grid; grid-template-columns: var(--tap) 1fr auto; align-items: center; gap: 4px; margin: -6px -6px 0; }
+.nr-mode-slot { justify-self: center; min-width: 0; }
+
+.nr-mode { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: var(--surface-2); }
+.nr-mode-option {
+  position: relative;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.nr-mode-option::before { content: ""; position: absolute; inset: -4px 0; }
+.nr-mode-option.selected { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: 0 1px 3px rgb(0 0 0 / .14); }
+
+.nr-date {
+  justify-self: end;
+  min-height: var(--tap);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 10px 0 12px;
+  border-radius: 22px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.nr-date svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+/* Not today: the pill stands out, so a past date is never entered by accident. */
+.nr-date.past { background: var(--accent-soft); font-weight: 600; }
+.nr-date:active { opacity: .6; }
+
+.nr-kinds { grid-template-columns: repeat(4, 1fr); }
+.nr-kinds .segment { position: relative; min-height: var(--seg-h); font-size: 15px; white-space: nowrap; }
+.nr-kinds .segment::before { content: ""; position: absolute; inset: -4px 0; }
+
+/* Amount: large, the caret shows which amount the keypad types. */
+.nr-money { display: flex; flex-direction: column; gap: 8px; }
+
+.nr-amount-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 4px 16px 8px;
+  border-radius: 18px;
+  background: var(--surface);
+}
+.nr-amount-box.active { box-shadow: 0 0 0 2px var(--accent); }
+.nr-amount-box.invalid { box-shadow: 0 0 0 2px var(--danger); }
+
+.nr-amount { display: block; width: 100%; min-height: var(--tap); text-align: left; }
+.nr-amount-value {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  font-size: var(--amount-size);
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -.025em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.nr-amount-value.size-m { font-size: calc(var(--amount-size) * .8); }
+.nr-amount-value.size-s { font-size: calc(var(--amount-size) * .62); }
+.nr-amount-value.empty .nr-digits { color: var(--ink-3); }
+.nr-sym.before { color: var(--ink-2); margin-right: 1px; }
+.nr-sym.after { margin-left: 8px; font-size: 20px; font-weight: 600; letter-spacing: 0; color: var(--ink-2); }
+.nr-caret { display: inline-block; align-self: center; width: 2px; height: .9em; margin-left: 2px; border-radius: 1px; background: var(--accent); }
+.nr-caret.small { height: 1.1em; vertical-align: -.2em; }
+
+.nr-words { min-height: 18px; font-size: 13px; line-height: 18px; color: var(--ink-2); overflow-wrap: anywhere; }
+
+.nr-rate {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  margin-top: 4px;
+  padding: 0 12px;
+  border-radius: 18px;
+  background: var(--surface-2);
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+}
+.nr-rate::before { content: ""; position: absolute; inset: -4px 0; }
+.nr-rate-kgs { color: var(--ink-2); font-weight: 400; }
+.nr-rate-typed.empty { color: var(--ink-3); }
+.nr-rate.warn { background: var(--warn-soft); color: var(--warn-ink); }
+.nr-rate.warn .nr-rate-kgs { color: inherit; }
+.nr-rate.active { box-shadow: inset 0 0 0 2px var(--accent); background: var(--surface); }
+.nr-rate.invalid { box-shadow: inset 0 0 0 2px var(--danger); }
+.nr-rate:active { opacity: .6; }
+
+.nr-amount-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding-top: 6px; }
+.nr-amount-label { font-size: 13px; color: var(--ink-2); }
+.nr-received-note { min-height: 18px; font-size: 13px; line-height: 18px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.nr-received-note.warn { color: var(--warn-ink); }
+
+/* Currency chips and the wallet chip under the amount. */
+.nr-money-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.nr-currencies { display: flex; gap: 6px; flex: none; }
+.nr-currencies .nr-chip { min-width: 46px; padding: 0 12px; justify-content: center; }
+/* The chosen currency is a state of the amount, not a loud choice. */
+.nr-currencies .chip.selected { background: var(--accent-soft); color: var(--accent); }
+.nr-debt-note { font-size: 14px; color: var(--ink-2); padding-right: 4px; }
+
+.nr-wallet { display: inline-flex; align-items: center; gap: 4px; padding: 0 10px 0 14px; min-width: 0; flex: 0 1 auto; }
+.nr-wallet-prefix { color: var(--ink-2); font-weight: 400; flex: none; }
+/* «из» / «в» only where it fits; the label says it anyway. */
+@media (max-width: 379px) { .nr-money-row .nr-wallet-prefix { display: none; } }
+.nr-wallet-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nr-wallet svg { width: 14px; height: 14px; flex: none; fill: none; stroke: var(--ink-2); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.nr-wallet.invalid { box-shadow: inset 0 0 0 2px var(--danger); }
+.nr-amount-head .nr-wallet { max-width: 70%; background: var(--surface-2); }
+
+/* Chips: wrap, never scroll sideways. 40 px to see, 48 px to tap. */
+.chip.nr-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--chip-h);
+  min-width: var(--tap);
+  max-width: 100%;
+  overflow: visible;
+  padding: 0 14px;
+  border-radius: 20px;
+}
+.chip.nr-chip::before { content: ""; position: absolute; inset: -4px 0; }
+.chip.nr-chip[hidden] { display: none; }
+.chip-label, .chip-title, .chip-sub { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.chip.chip-two {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  min-height: var(--two-h);
+  padding: 4px 12px;
+  border-radius: 14px;
+  text-align: left;
+}
+.chip-title { font-size: 15px; font-weight: 600; line-height: 19px; }
+.chip-sub { font-size: 13px; line-height: 17px; color: var(--ink-2); }
+.chip.selected .chip-sub { color: inherit; opacity: .85; }
+
+.chip.chip-more { background: transparent; color: var(--accent); font-weight: 600; box-shadow: inset 0 0 0 1px var(--line); }
+.chip.chip-more:active { background: var(--accent-soft); }
+
+.chip-group { display: flex; flex-direction: column; min-width: 0; }
+.chip-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 4px 6px; }
+.chip-group-label { font-size: 13px; font-weight: 500; letter-spacing: .03em; text-transform: uppercase; color: var(--ink-2); }
+.chip-group-note { font-size: 13px; color: var(--ink-3); }
+.chip-group-action { margin: -12px -4px -12px auto; min-height: var(--tap); padding: 0 4px 0 12px; font-size: 15px; font-weight: 600; color: var(--accent); text-transform: none; letter-spacing: 0; }
+.chip-group-action:active { opacity: .5; }
+.chip-group.invalid .chip-group-label { color: var(--danger); }
+.chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.chip-grid .chip { width: 100%; max-width: none; }
+
+/* The kind's chips over the keypad (Недавние, Кто, sources, pairs, people). */
+.nr-quick { display: flex; flex-direction: column; gap: var(--nr-gap); }
+/* At least two names per row: a long one is cut, not given a row of its own. */
+.nr-quick .chip-wrap[data-rows] .nr-chip { max-width: calc(50% - 3px); }
+.nr-quick:empty { display: none; }
+.nr-line { padding: 0 4px; font-size: 14px; color: var(--ink-2); }
+
+/* Details: one grouped card, chips inside on the second surface. */
+.nr-details { display: flex; flex-direction: column; gap: 10px; }
+.nr-card .chip-group.in-card { padding: 10px 16px 12px; border-top: .5px solid var(--line); }
+.nr-card > :first-child { border-top: 0; }
+.nr-card .chip-group-head { padding: 0 0 6px; }
+.nr-card .chip-group-label { text-transform: none; letter-spacing: 0; font-size: 13px; }
+.nr-card .chip { background: var(--surface-2); }
+.nr-card .chip.selected { background: var(--accent); color: var(--accent-ink); }
+.nr-card .chip.chip-more { background: transparent; }
+.nr-card .form-row { padding: 4px 16px; }
+
+.nr-summary { justify-content: space-between; min-height: 50px; }
+.nr-summary .row-value { font-weight: 600; }
+.nr-summary svg { width: 20px; height: 20px; flex: none; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.nr-qty .row-value { font-variant-numeric: tabular-nums; }
+.nr-qty.active { box-shadow: inset 0 0 0 2px var(--accent); border-radius: var(--radius); }
+.nr-note { background: var(--surface); }
+
+/* Dock: the keypad (open on entry) and «Сохранить», always at the bottom. */
+.nr-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: var(--key-gap);
+  margin: auto -16px 0;
+  padding: 6px 16px calc(env(safe-area-inset-bottom) + 6px);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-top: .5px solid var(--line);
+}
+
+.keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--key-gap); }
+.keypad[hidden] { display: none; }
+.key {
+  min-height: var(--key-h);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 25px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 1px 0 rgb(0 0 0 / .1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.key-comma, .key-erase { background: transparent; box-shadow: none; }
+.key-comma { font-size: 28px; font-weight: 600; }
+.key-erase svg { width: 28px; height: 28px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.key:active { background: var(--surface-2); }
+.key-comma:active, .key-erase:active { background: var(--surface); }
+
+.nr-save { width: 100%; min-height: var(--save-h); }
+.nr-save[aria-disabled="true"] { background: var(--surface-2); color: var(--ink-2); font-weight: 500; }
+.nr-save[aria-disabled="true"]:active { transform: none; }
+
+/* Date sheet: today, yesterday, any past day. */
+.nr-date-options { display: flex; flex-direction: column; gap: 8px; padding: 6px 0 4px; }
+.nr-date-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 17px;
+  text-align: left;
+  cursor: pointer;
+}
+.nr-date-option.selected { box-shadow: inset 0 0 0 2px var(--accent); }
+.nr-date-option:active { background: var(--accent-soft); }
+.nr-date-value { color: var(--ink-2); font-size: 15px; font-variant-numeric: tabular-nums; }
+.nr-date-note { padding: 4px 4px 0; font-size: 13px; color: var(--ink-2); }
