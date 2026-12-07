@@ -1,16 +1,19 @@
 // Directories (SPEC §5, §8): wallets and people, кто, objects, categories, «за что»,
-// tags. Adding, renaming, archive, finish, order and deleting unused rows — every
-// change with its audit_log row in one transaction (invariants 4, 5). Merging is
-// stage 3. Names are unique by the §8.1 norm within their scope (SPEC §8.3):
+// tags. Adding, renaming, archive, finish, order, deleting unused rows and merging
+// (stage 3) — every change with its audit_log row in one transaction (invariants 4, 5).
+// Names are unique by the §8.1 norm within their scope (SPEC §8.3):
 // wallets and people among all non-car wallets, categories within their kind,
 // «за что» within a category, кто, objects and tags in the whole table.
-import { SERVICE_CATEGORY_CODES, db, insertRow, updateRow, writeAudit } from './db.js';
-import { LedgerError, RECORD_TABLES, addOpenings, checkStarted } from './ledger.js';
+import { recordsChanged } from './changes.js';
+import { Dexie, SERVICE_CATEGORY_CODES, db, insertRow, updateRow, writeAudit } from './db.js';
+import {
+  LedgerError, MERGE_TABLES, RECORD_TABLES, addOpenings, checkStarted, reassignRefs, toLedgerError,
+} from './ledger.js';
 import { CURRENCIES, pluralRu, todayIso } from './money.js';
 import { LIMITS, UNITS, cleanName, findSimilar, normFor, normalizeName } from './names.js';
 
 export {
-  normalizeName, normalizeParty, shortName, findSimilar, cleanName, normFor, LIMITS, UNITS,
+  normalizeName, normalizeParty, shortName, findSimilar, cleanName, normFor, LIMITS, UNITS, splitPurpose,
 } from './names.js';
 
 export const DICT_TABLES = ['wallets', 'parties', 'objects', 'categories', 'purposes', 'tags'];
@@ -219,12 +222,16 @@ export async function addEntry(table, fields = {}) {
 }
 
 // A wallet or person with its openings in ONE transaction. Revived → the openings go to it.
+// Once that transaction (the outermost one) has committed, the openings it wrote are
+// announced to js/changes.js, so the store and the screens count them.
 export async function addWallet(fields, openings = [], { today = todayIso() } = {}) {
-  return db.transaction('rw', RECORD_TABLES, async () => {
+  const result = await db.transaction('rw', RECORD_TABLES, async () => {
     const { row, revived } = await addEntry('wallets', fields);
     const records = openings?.length ? await addOpenings(row.id, openings, { today }) : [];
     return { row, revived, records };
   });
+  if (!Dexie.currentTransaction && result.records.length) recordsChanged(result.records.map((record) => record.id));
+  return result;
 }
 
 // Rename (SPEC §8.3). Same norm as the row itself → only the spelling changes. Taken by
@@ -495,4 +502,114 @@ export async function moveEntry(table, id, delta) {
     }
     return result;
   });
+}
+
+// Merge «Объединить с…» (SPEC §8.3, example J; stage 3) ----------------------------
+
+// Directories whose rows can be merged: кто, «за что» (within its category), метки.
+export const MERGE_DIRS = ['parties', 'purposes', 'tags'];
+
+const PROTECTED_MERGE = 'Эту строку приложение использует — её нельзя объединить в другую';
+
+// Whether a row may be merged into another one: a row with a code («Бухгалтерия»,
+// «Банковские комиссии»…) stays — the app finds it by that code.
+export function isMergeable(table, row) {
+  return MERGE_DIRS.includes(table) && Boolean(row) && !row.code;
+}
+
+// The aliases of `into` after `from` is merged into it: from's name and aliases are
+// added as typed, each skipped when its norm is into's own norm or already there.
+export function mergedAliases(table, into, from) {
+  const aliases = [...(into.aliases ?? [])];
+  const seen = new Set([into.norm ?? normFor(table, into.name), ...aliases.map((alias) => normFor(table, alias))]);
+  for (const alias of [from.name, ...(from.aliases ?? [])]) {
+    const norm = normFor(table, alias);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    aliases.push(alias);
+  }
+  return aliases;
+}
+
+// What `from` keeps after a merge besides its name: its phone where `into` has none, its
+// note added to `into`'s (a different phone goes into the note too), its unit where
+// `into` has none. Only fields the rows have. → fields to write into `into`
+export function mergedDetails(into, from) {
+  const fields = {};
+  const text = (value) => cleanName(value ?? '');
+  const notes = [text(into.note)];
+  if ('phone' in into || 'phone' in from) {
+    const [mine, theirs] = [text(into.phone), text(from.phone)];
+    if (!mine && theirs) fields.phone = theirs;
+    else if (mine && theirs && normalizeName(mine) !== normalizeName(theirs)) notes.push(theirs);
+  }
+  if ('unit' in into && !into.unit && from.unit) fields.unit = from.unit;
+  if ('note' in into || 'note' in from) {
+    const theirs = text(from.note);
+    if (theirs && !notes.includes(theirs)) notes.push(theirs);
+    const note = notes.filter(Boolean).join(' · ').slice(0, LIMITS.note).trim();
+    if (note !== text(into.note)) fields.note = note;
+  }
+  return fields;
+}
+
+// Counts on screens: «1 200 записей» (no-break space between the thousands).
+const groupCount = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+
+// The question before a merge (stage-3 plan 2.9). records: the records of `from`,
+// deleted ones included (whereUsed); with none the first sentence is left out.
+export function mergeConfirmText(fromName, intoName, records) {
+  const parts = [];
+  if (records > 0) {
+    const noun = pluralRu(records, ['запись', 'записи', 'записей']);
+    parts.push(`${groupCount(records)} ${noun} «${fromName}» ${noun === 'запись' ? 'перейдёт' : 'перейдут'} к «${intoName}».`);
+  }
+  parts.push(`«${fromName}» станет другим написанием «${intoName}»: при вводе найдётся «${intoName}».`);
+  parts.push('Отменить нельзя.');
+  return parts.join(' ');
+}
+
+// SPEC §8.3 «Объединить». table: 'parties' | 'purposes' | 'tags'. ONE transaction over
+// MERGE_TABLES: every reference to `fromId` moves to `intoId` (ledger.reassignRefs:
+// records incl. deleted ones, templates, loans, car buyers — records keep updated_at);
+// from's name and aliases become aliases of `into` (audit 'merge-into'); the `from` row
+// is deleted (audit 'merge', after = { into }). Refusals: a row missing ('not-found');
+// the same row ('invalid'); «за что» of another category ('merge-scope'); `from` with a
+// code ('protected'); `into` in the archive ('invalid'). It cannot be undone — the
+// screen asks first. After the commit the moved records go to js/changes.js.
+// → { into: the updated row, moved: { records: [ids], templates, loans, cars } }
+export async function mergeEntry(table, fromId, intoId) {
+  if (!MERGE_DIRS.includes(table)) throw new LedgerError('Объединять можно только кто, «за что» и метки', { code: 'invalid' });
+  if (!fromId || !intoId) throw notFound();
+  let result;
+  try {
+    result = await db.transaction('rw', MERGE_TABLES, async () => {
+      const [from, into] = await Promise.all([db.table(table).get(fromId), db.table(table).get(intoId)]);
+      if (!from || !into) throw notFound();
+      if (from.id === into.id) throw new LedgerError('Это та же строка', { code: 'invalid' });
+      if (table === 'purposes' && from.category_id !== into.category_id) {
+        throw new LedgerError('Объединять «за что» можно только внутри категории', { code: 'merge-scope' });
+      }
+      if (!isMergeable(table, from)) throw new LedgerError(PROTECTED_MERGE, { code: 'protected' });
+      if (isArchived(table, into)) throw new LedgerError('Объединять можно только со строкой не из архива', { code: 'invalid' });
+
+      const moved = await reassignRefs(table, from.id, into.id);
+      const after = await updateRow(table, into.id, { aliases: mergedAliases(table, into, from), ...mergedDetails(into, from) }, 'merge-into');
+      await db.table(table).delete(from.id);
+      await writeAudit(table, from.id, 'merge', from, { into: into.id });
+      return { into: after, moved };
+    });
+  } catch (error) {
+    throw toLedgerError(error);
+  }
+  if (!Dexie.currentTransaction && result.moved.records.length) recordsChanged(result.moved.records);
+  return result;
+}
+
+// Search in a directory list (Ещё → Кто): name, phone and the names merged into the
+// row (aliases). needle: normalizeName of the typed text; empty → every row.
+export function matchesSearch(row, needle) {
+  if (!needle) return true;
+  if (normalizeName(`${row.name} ${row.phone ?? ''}`).includes(needle)) return true;
+  return (row.aliases ?? []).some((alias) => normalizeName(alias).includes(needle));
 }

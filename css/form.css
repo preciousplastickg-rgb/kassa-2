@@ -254,6 +254,37 @@
 .key:active { background: var(--surface-2); }
 .key-comma:active, .key-erase:active { background: var(--surface); }
 
+/* Warnings of SPEC §7.2 (stage 3): lines right above «Сохранить», never a block on it.
+   With the keypad open one line, cut, so the kind's chips keep their place. */
+.nr-warnings { display: flex; flex-direction: column; gap: 2px; padding: 4px 12px; border-radius: 10px; background: var(--warn-soft); }
+.nr-warnings[hidden] { display: none; }
+.nr-warning { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: 13px; line-height: 18px; color: var(--warn-ink); }
+.nr-warning-text { min-width: 0; overflow-wrap: anywhere; }
+/* The amount of a cut line never shrinks (the lead is cut instead). */
+.nr-dock.open .nr-warning-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nr-warning-amount { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.nr-warning-more { flex: none; color: var(--ink-2); white-space: nowrap; }
+/* A warning line with the keypad open: the keypad and «Сохранить» give up the room it
+   takes (keys stay ≥ 44), so the dock's top hardly moves and «Недавние» and «Кто» stay
+   above it on a 360×740 phone (SPEC §13 row 3). */
+.nr-dock.open.has-warnings {
+  --key-h: 44px;
+  --key-gap: 3px;
+  --save-h: 44px;
+  padding-top: 2px;
+  padding-bottom: calc(env(safe-area-inset-bottom) + 2px);
+}
+.nr-dock.open.has-warnings .nr-warnings { padding-top: 2px; padding-bottom: 2px; }
+
+/* An edit keeps its kind: the other kinds are shown, not chosen. */
+.nr-kinds .segment[aria-disabled="true"] { color: var(--ink-3); }
+/* An edit's income sources on the other side of «Шеф дал» (a move) cannot be chosen. */
+.nr-chip[aria-disabled="true"] { color: var(--ink-3); }
+.nr-chip[aria-disabled="true"]:active { transform: none; opacity: 1; }
+
+/* «Бетон + в заметку «М300»» in the «за что» picker (SPEC §8.1). */
+.picker-extra { color: var(--accent); }
+
 .nr-save { width: 100%; min-height: var(--save-h); }
 .nr-save[aria-disabled="true"] { background: var(--surface-2); color: var(--ink-2); font-weight: 500; }
 .nr-save[aria-disabled="true"]:active { transform: none; }

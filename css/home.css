@@ -1,0 +1,102 @@
+/* Главная (SPEC §6.1, stage-3 plan 2.7): independent blocks that fold by their header.
+   Tokens of css/app.css only, light and dark; every control at least 44 px. */
+
+.home-blocks { display: flex; flex-direction: column; gap: 18px; }
+.home-blocks:empty, .home-slot:empty { display: none; }
+.home-block { display: flex; flex-direction: column; gap: 6px; }
+
+/* The head: the fold toggle takes the width, the block's own control sits beside it. */
+.block-head-row { display: flex; align-items: center; gap: 8px; min-height: var(--tap); }
+.home-block-head {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: var(--tap);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+  text-align: left;
+  color: var(--ink);
+}
+.home-block-title { font-size: 20px; font-weight: 700; letter-spacing: -.01em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-block-chevron {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform: rotate(90deg);
+  transition: transform .15s;
+}
+.home-block-head[aria-expanded="false"] .home-block-chevron { transform: rotate(0deg); }
+.home-block-head:active { opacity: .6; }
+
+.home-block-total {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: var(--tap);
+  padding: 0 4px;
+  text-align: right;
+  font-size: 17px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.home-block-total::after { content: " ›"; color: var(--ink-3); }
+.home-block-total:active { opacity: .6; }
+
+.home-block-link {
+  flex: none;
+  min-width: var(--tap);
+  min-height: var(--tap);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 4px;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 15px;
+}
+.home-block-link:active { opacity: .6; }
+
+.home-block-body { display: flex; flex-direction: column; gap: 10px; }
+.home-block-body[hidden] { display: none; }
+
+/* «Деньги»: a wallet's currencies wrap between each other, never inside an amount. */
+/* The name keeps at least a third of the row, so the amounts wrap at « · » first and a word
+   of the name («Наличные») is never split at 360 px; only a single over-long word breaks. */
+.home-money-row .row-main { flex: 1 0 34%; }
+.home-money-row .row-title { overflow-wrap: break-word; }
+.home-money-amount {
+  flex: 0 1 auto;
+  max-width: 62%;
+  text-align: right;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
+}
+.home-money-amount.home-minus { color: var(--danger); }
+.home-spent { color: var(--ink-2); font-weight: 400; }
+.home-people { display: flex; flex-direction: column; gap: 6px; }
+.home-subhead { padding: 0 16px; font-size: 13px; font-weight: 400; color: var(--ink-2); }
+
+/* «Последние записи»: rows of js/ui/record-row.js in a card. */
+.home-latest { padding-top: 0; padding-bottom: 0; }
+
+/* «Из чего сложилось» */
+.home-breakdown { gap: 12px; padding-bottom: 4px; }
+.home-breakdown-row .row-title { font-weight: 400; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.home-breakdown-total {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 0 16px;
+  font-weight: 600;
+}
+.home-breakdown-sum { text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.home-breakdown-note { padding: 0 16px; font-size: 13px; color: var(--ink-2); }

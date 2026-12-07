@@ -3,7 +3,7 @@
 // Several apps share the github.io origin (1.7.x, the preview, later 2.0.0), so the
 // cache carries the folder it serves and a worker deletes only its own old caches
 // (SPEC §3, CLAUDE.md invariant 13).
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const FOLDER = new URL(self.registration.scope).pathname.split('/').filter(Boolean).pop() ?? 'root';
 const PREFIX = `kassa2-${FOLDER}-`;
 const CACHE = `${PREFIX}${VERSION}`;
@@ -27,6 +27,15 @@ const PRECACHE = [
   'js/theme.js',
   'js/ui/plus.js',
   'js/ledger.js',
+  'js/changes.js',
+  'js/refs.js',
+  'js/debts.js',
+  'js/pivot.js',
+  'js/excel.js',
+  'js/store.js',
+  'js/save.js',
+  'js/describe.js',
+  'js/ui/record-row.js',
   'js/settings-rules.js',
   'js/start.js',
   'js/ui/date-sheet.js',
@@ -53,9 +62,19 @@ const PRECACHE = [
   'js/version.js',
   'js/screens/home.js',
   'js/screens/journal.js',
+  'js/screens/record.js',
+  'js/screens/deleted.js',
+  'js/journal-query.js',
+  'js/ui/swipe-row.js',
+  'css/journal.css',
   'js/screens/more.js',
   'js/screens/new-record.js',
+  'js/form-chips.js',
   'js/screens/objects.js',
+  'js/screens/object.js',
+  'js/objects-model.js',
+  'css/home.css',
+  'css/objects.css',
   'js/screens/reports.js',
   'js/ui/chips.js',
   'js/ui/combo.js',

@@ -32,6 +32,12 @@ body:not(.focused) > .toast { bottom: calc(env(safe-area-inset-bottom) + 132px);
 /* Over an open sheet the toast lives in its dialog, above the sheet. */
 .sheet .toast { top: calc(env(safe-area-inset-top) + 12px); bottom: auto; }
 
+/* In the full-screen form (open keypad, «Сохранить» at the bottom) the toast — a write
+   error, the form stays open — sits at the top instead, and one without an action lets
+   taps through to the head row under it: no tap is lost for its 3 s. */
+body.focused:has(.nr-head) > .toast { top: calc(env(safe-area-inset-top) + 12px); bottom: auto; }
+body.focused:has(.nr-head) > .toast:not(.has-action) { pointer-events: none; }
+
 /* Главная */
 .page-sub { color: var(--ink-2); font-size: 15px; margin-top: 2px; overflow-wrap: anywhere; }
 .banner > p { flex: 1; min-width: 0; padding: 10px 0; }

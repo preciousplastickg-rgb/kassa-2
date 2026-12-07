@@ -1,26 +1,42 @@
-// New record — the stage-1 prototype of SPEC §6.2 (the reference for docs/design/).
-// It reads the demo data and never writes: saving arrives in stage 3 with ledger.js,
-// «Сохранить» only says so. Ranking of chips here is a draft for the look; stage 3
-// moves it into tested pure functions.
+// New record — SPEC §6.2, the approved look of docs/design/ (its 9 decisions stay), and
+// since stage 3 the one form that writes: a new record, an edit (`/new?id=`), «Повторить»
+// (`/new?repeat=`), a preset object (`/new?object=`) or category (`/new?category=`) and
+// a kind (`/new?kind=out|in|move|give`). Every write goes through save.js saveDraft
+// (one transaction with the names typed here, stage-3 plan 2.3, 4.3); the checks of
+// SPEC §7.2 come live from ledger.js checkRecord: refusals in «Сохранить», warnings as
+// lines above it. The ranking of chips is js/form-chips.js.
 //
 // Layout: header (✕ · «Оплачено | В долг» · date, then the four kinds), the amount
 // with currency chips and the wallet chip, the chips of the kind (Недавние and Кто
 // for an expense), then the details card; at the bottom a dock with the own keypad
-// (open on entry) and «Сохранить», always visible. A chip tap folds the keypad, a
-// tap on an amount opens it for that amount.
+// (open on entry), the warnings and «Сохранить», always visible. A chip tap folds the
+// keypad, a tap on an amount opens it for that amount.
 import { PURPOSE_CODES, SERVICE_CATEGORY_CODES, db } from '../db.js';
-import { shortName } from '../dict.js';
+import { balanceAt as balanceOf } from '../debts.js';
+import { canEditInForm, partyLabel, toastText } from '../describe.js';
+import {
+  BOSS_SOURCE, WINDOW_MS, buildDraft, currencyCodes, defaultSource, defaultWallet, formFromRecord, frequentKeys, recentCombos,
+  recentKeys, sourceCategories, tagIds, typedValues, whoIds,
+} from '../form-chips.js';
+import { checkRecord, deleteRecord, toLedgerError, undoUpdate } from '../ledger.js';
 import {
   CURRENCIES, RATE_ONE, addDays, amountInWords, computeRates, currencyInfo, daysBetween, formatDate, formatMoney, formatRate, parseAmount,
   parseRate, rateOn, todayIso,
 } from '../money.js';
+import {
+  LIMITS, cleanName, normalizeName, normalizeParty, shortName, splitPurpose,
+} from '../names.js';
+import { goBack } from '../nav.js';
+import { makeRefs } from '../refs.js';
+import { saveDraft } from '../save.js';
+import { getRecords } from '../store.js';
 import { openDateSheet as pickDate } from '../ui/date-sheet.js';
 import { chip, chipGroup, fitRows, groupAction, moreChip } from '../ui/chips.js';
 import { el } from '../ui/dom.js';
 import { backButton } from '../ui/form.js';
 import { createKeypad, displayTyped, pressKey } from '../ui/keypad.js';
 import { openPicker } from '../ui/picker.js';
-import { toast } from '../ui/toast.js';
+import { dismissToast, toast } from '../ui/toast.js';
 
 const KINDS = [
   { key: 'out', label: 'Расход' },
@@ -38,65 +54,41 @@ const PEOPLE_CHIPS = 5;
 const WALLET_CHIPS = 5;
 const CURRENCY_CHIPS = 2; // сом and the wallet's latest other one; the rest under «Ещё…» (fits 360 px with the wallet chip)
 const RECORDS_READ = 800; // newest by number: enough for chips, cheap with 50 000 records
-const WINDOW_MS = 60 * 86400000; // «частые» — over the last 60 days of entry
 const WORDS_FROM_KGS = 100000 * 100; // amount in words from 100 000 сом
 const STALE_RATE_DAYS = 31;
-const IN_SOURCE_CODES = ['accounting', 'loan', 'supplier_refund', 'other_income'];
-const BOSS_SOURCE = 'boss';
-const SAVE_LATER = 'Запись появится на этапе 3';
+const WARNINGS_SHOWN = 2; // lines above «Сохранить» (one while the keypad is open), then «и ещё N»
+const LEAVE_TO = '/journal'; // a record the form cannot open goes back to the journal
 
-const LEGAL_FORM = /^(осоо|ооо|ип|оао|зао|общество с ограниченной ответственностью|индивидуальный предприниматель)\s+/i;
 const PENCIL = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>';
 const CHEVRON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
 
 const symbolOf = (code) => currencyInfo(code)?.symbol ?? code;
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.name.localeCompare(b.name, 'ru');
-// Chips show a party without its legal form; the full name stays in the title.
-const partyLabel = (name) => shortName(name).replace(LEGAL_FORM, '').replace(/^[«"„“](.*)[»"“”]$/, '$1');
-
-// Unique keys in entry order, newest first (records come newest first).
-function recentKeys(records, keyOf, limit) {
-  const keys = [];
-  for (const record of records) {
-    const key = keyOf(record);
-    if (key == null || keys.includes(key)) continue;
-    keys.push(key);
-    if (keys.length >= limit) break;
-  }
-  return keys;
-}
-
-// Frequency over the window by entry, then freshness. The newest one always stays
-// in, so the combination just entered can be repeated at once.
-function frequentKeys(records, keyOf, limit, cutoff) {
-  const stats = new Map();
-  records.forEach((record, index) => {
-    const key = keyOf(record);
-    if (key == null) return;
-    let item = stats.get(key);
-    if (!item) {
-      item = { key, first: index, count: 0, record };
-      stats.set(key, item);
-    }
-    if (Date.parse(record.created_at) >= cutoff) item.count += 1;
-  });
-  const all = [...stats.values()];
-  const newest = all[0];
-  const top = [...all].sort((a, b) => b.count - a.count || a.first - b.first).slice(0, limit);
-  if (newest && !top.includes(newest)) top[top.length - 1] = newest;
-  return top.sort((a, b) => b.count - a.count || a.first - b.first);
-}
+const byName = (a, b) => a.name.localeCompare(b.name, 'ru');
+const KEYPAD_FIELDS = new Set(['amount', 'rate', 'to_amount']);
 
 export function renderNewRecord({ view, params, isCurrent }) {
+  // The toast of the screen below (the last save's «№ 512 · … · Отменить») would lie over
+  // the keypad's bottom row, «Отменить» over «⌫»: a new record is the next thing, it goes.
+  dismissToast();
   const today = todayIso();
+  const editId = params?.get('id') || null;
+  const repeatId = editId ? null : params?.get('repeat') || null;
+  const mode = editId ? 'edit' : repeatId ? 'repeat' : 'new';
+  const presetObject = mode === 'new' ? params?.get('object') || null : null;
+  const presetCategory = mode === 'new' ? params?.get('category') || null : null;
   const askedKind = params?.get('kind');
   const state = {
-    kind: KINDS.some((kind) => kind.key === askedKind) ? askedKind : 'out',
+    kind: KINDS.some((kind) => kind.key === askedKind) && !presetObject && !presetCategory ? askedKind : 'out',
     debt: false,
     date: today,
     typed: { amount: '', to_amount: '', qty: '', rate: '' },
+    // The rate was typed on the keypad in this form session: only then is it written to
+    // «Курсы» (plan 4.2.1). A record's own rate shown for an edit is not.
+    rateTyped: false,
     target: 'amount',
-    keypadOpen: true,
+    // An edit and «Повторить» come with the amount: the keypad starts folded (one tap to save).
+    keypadOpen: mode === 'new',
     currency: 'KGS',
     to_currency: 'KGS',
     wallet_id: null,
@@ -105,6 +97,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
     category_id: null,
     party_id: null,
     object_id: null,
+    // The object of `/new?object=` (the object card's «+»): «Недавние» and «Кто» keep it
+    // unless the chosen category has no object (SPEC §6 «+ на этапе 3»).
+    objectManual: null,
     car_id: null,
     purpose_id: null,
     tag_ids: [],
@@ -113,9 +108,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
     categoryOpen: false,
     flash: null,
   };
-  // Names created in this form. Stage 1 keeps them only here: nothing is written.
+  // Names typed in this form (кто, «за что», метки, люди): only here until «Сохранить»,
+  // which creates them together with the record (SPEC §6.2 «Этап 3»). Closing creates nothing.
   const created = { parties: [], purposes: [], tags: [], people: [] };
   let refs = null;
+  let waiting = mode !== 'new'; // the record of an edit or «Повторить» is not read yet
+  let saving = false;
+  let storeRecords = null; // every record (js/store.js) for the minus warning; null until read
+  const balances = new Map(); // balance memo by wallet × currency × date (plan §3)
 
   // Skeleton first: the window shows at once, the chips fill in when the data is read.
   const modeBox = el('div', { class: 'nr-mode-slot' });
@@ -133,9 +133,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
     placeholder: 'Заметка',
     autocomplete: 'off',
     enterKeyHint: 'done',
+    maxLength: LIMITS.note,
     'aria-label': 'Заметка',
     'data-testid': 'note',
-    onInput: () => { state.note = noteInput.value; },
+    'data-field': 'note',
+    onInput: () => {
+      state.note = noteInput.value;
+      renderDock();
+    },
     onFocus: () => {
       // The system keyboard takes over: the own pad folds.
       if (!state.keypadOpen) return;
@@ -148,8 +153,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
     },
   });
   const keypad = createKeypad({ onKey: press });
+  const warningsBox = el('div', { class: 'nr-warnings', 'aria-live': 'polite', hidden: true });
   const saveButton = el('button', { class: 'button button-primary button-save nr-save', type: 'button', 'data-testid': 'save', onClick: save });
-  const dock = el('div', { class: 'nr-dock' }, keypad, saveButton);
+  const dock = el('div', { class: 'nr-dock' }, keypad, warningsBox, saveButton);
+  if (mode === 'edit') view.dataset.mode = 'edit';
   view.replaceChildren(head, moneyBlock, quick, details, dock);
   attachKindSwipe();
   renderAll();
@@ -157,9 +164,24 @@ export function renderNewRecord({ view, params, isCurrent }) {
   loadRefs().then((loaded) => {
     if (!isCurrent()) return;
     refs = loaded;
+    if (mode !== 'new' && !applyRecord(loaded.record)) return;
+    waiting = false;
+    applyPresets();
     applyKindDefaults();
     renderAll();
+  }).catch((error) => {
+    if (!isCurrent()) return;
+    toast(`Не получилось открыть: ${error?.message ?? String(error)}`);
   });
+
+  // The store's records (all of them) for the minus warning; «Сохранить» never waits for it.
+  getRecords().then((list) => {
+    storeRecords = list;
+    balances.clear();
+    if (!isCurrent()) return;
+    renderDock();
+    fit();
+  }).catch(() => {});
 
   // Hardware keys type too (a Mac, the tests); never while a field or sheet has them.
   function onKeydown(event) {
@@ -176,12 +198,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
   return () => {
     document.removeEventListener('keydown', onKeydown);
     window.removeEventListener('resize', fit);
+    if (view.dataset.mode === 'edit') delete view.dataset.mode;
   };
 
   // Data -------------------------------------------------------------------------
 
   async function loadRefs() {
-    const [records, wallets, categories, parties, objects, purposes, tags, rates, loans] = await Promise.all([
+    const recordId = editId ?? repeatId;
+    const [records, wallets, categories, parties, objects, purposes, tags, rates, loans, record] = await Promise.all([
       db.records.orderBy('number').reverse().limit(RECORDS_READ).toArray(),
       db.wallets.toArray(),
       db.categories.toArray(),
@@ -191,46 +215,89 @@ export function renderNewRecord({ view, params, isCurrent }) {
       db.tags.toArray(),
       db.rates.toArray(),
       db.loans.toArray(),
+      recordId ? db.records.get(recordId) : null,
     ]);
-    const live = records.filter((record) => !record.deleted_at);
-    const walletById = new Map(wallets.map((row) => [row.id, row]));
-    const categoryById = new Map(categories.map((row) => [row.id, row]));
+    const live = records.filter((row) => !row.deleted_at);
+    // Refs of ledger.js (archived rows included) for checkRecord, describe.js and the toast.
+    const all = makeRefs({ wallets, categories, purposes, parties, objects, tags, loans, rates });
+    const { walletById, categoryById } = all;
     const isCar = (id) => walletById.get(id)?.kind === 'car';
     const isService = (id) => SERVICE_CATEGORY_CODES.includes(categoryById.get(id)?.code);
     const usableWallets = wallets.filter((row) => !row.archived && row.kind !== 'car').sort(byPosition);
     const boss = wallets.find((row) => row.boss) ?? null;
     const isPerson = (id) => walletById.get(id)?.kind === 'person' && !walletById.get(id)?.boss;
+    const sources = sourceCategories(categories);
+    const sourceIds = new Set(sources.map((row) => row.id));
     return {
+      all,
+      record: record ?? null,
       live,
       cutoff: Date.now() - WINDOW_MS,
       walletById,
       categoryById,
-      partyById: new Map(parties.map((row) => [row.id, row])),
-      objectById: new Map(objects.map((row) => [row.id, row])),
-      purposeById: new Map(purposes.map((row) => [row.id, row])),
-      tagById: new Map(tags.map((row) => [row.id, row])),
+      partyById: all.partyById,
+      objectById: all.objectById,
+      purposeById: all.purposeById,
+      tagById: all.tagById,
       wallets: usableWallets,
+      // Archived wallets stay reachable in «Ещё…» of the wallet chip (SPEC §7.2).
+      archivedWallets: wallets.filter((row) => row.archived && row.kind !== 'car').sort(byPosition),
       boss,
       people: usableWallets.filter((row) => row.kind === 'person' && !row.boss),
       cars: wallets.filter((row) => row.kind === 'car' && !row.archived).sort(byPosition),
       outCategories: categories.filter((row) => row.kind === 'out' && !row.archived && !SERVICE_CATEGORY_CODES.includes(row.code)).sort(byPosition),
-      inSources: IN_SOURCE_CODES.map((code) => categories.find((row) => row.kind === 'in' && row.code === code && !row.archived)).filter(Boolean),
+      inSources: sources,
       parties: parties.filter((row) => !row.archived),
       objects: objects.slice().sort(byPosition),
       // «Разница по бартеру» is set by the app itself (SPEC §5), never offered.
-      purposes: purposes.filter((row) => !row.archived && row.code !== PURPOSE_CODES.barterDifference),
-      tags: tags.filter((row) => !row.archived),
-      rates: rates.slice().sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at)),
-      loans,
+      // By name, as in «Ещё → Справочники»: the pickers list them so, and the chips that
+      // no history ranks are not a random pick of the table's id order.
+      purposes: purposes.filter((row) => !row.archived && row.code !== PURPOSE_CODES.barterDifference).sort(byName),
+      tags: tags.filter((row) => !row.archived).sort(byName),
+      // An edit never compares with the record's own exchange rate row (plan 4.2).
+      rates: rates.filter((row) => !editId || row.record_id !== editId)
+        .sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at)),
       // Expenses that make chips: paid or bought in debt, no service categories, no cars.
       expenses: live.filter((row) => row.kind === 'out' && (!row.debt || row.debt === 'credit') && !isService(row.category_id) && !isCar(row.wallet_id)),
-      // Incomes of the source chips (a borrow carries the «Заём» category, a refund of an advance none).
-      incomes: live.filter((row) => row.kind === 'in' && row.debt !== 'refund' && IN_SOURCE_CODES.includes(categoryById.get(row.category_id)?.code)),
+      // Incomes of the shown source chips (a borrow carries «Заём», a refund of an advance none).
+      incomes: live.filter((row) => row.kind === 'in' && row.debt !== 'refund' && sourceIds.has(row.category_id)),
       bossIns: live.filter((row) => row.kind === 'move' && boss && row.wallet_id === boss.id),
       gives: live.filter((row) => row.kind === 'move' && isPerson(row.to_wallet_id) && !isCar(row.wallet_id)),
       moves: live.filter((row) => row.kind === 'move' && !isCar(row.wallet_id) && !isCar(row.to_wallet_id)
         && !(boss && row.wallet_id === boss.id) && !isPerson(row.to_wallet_id)),
     };
+  }
+
+  // An edit or «Повторить»: the record's fields into the form (plan 2.3). A record the
+  // form cannot open sends the user back with the reason. → whether the form goes on.
+  function applyRecord(record) {
+    const leave = (text) => {
+      toast(text);
+      goBack(LEAVE_TO);
+      return false;
+    };
+    if (!record) return leave('Не найдено');
+    if (mode === 'edit' && record.deleted_at) return leave('Запись удалена — сначала верните её');
+    if (!canEditInForm(record, refs.all)) return leave(mode === 'edit' ? 'Эту запись форма пока не меняет' : 'Такую запись форма пока не повторяет');
+    const fields = formFromRecord(record, refs.all, { mode, today, rateOnDate: rateRowOn });
+    Object.assign(state, fields, { typed: { ...fields.typed }, walletManual: true, keypadOpen: false, target: 'amount' });
+    noteInput.value = state.note;
+    // A debt has no wallet: «Оплачено» then starts from the last one used.
+    if (!state.wallet_id) state.wallet_id = defaultWallet(refs.expenses, usable) ?? refs.wallets.find((row) => row.kind === 'money')?.id ?? null;
+    return true;
+  }
+
+  // `/new?object=` and `/new?category=`: an expense with that object or category.
+  function applyPresets() {
+    if (presetObject && object(presetObject)) {
+      state.object_id = presetObject;
+      state.objectManual = presetObject;
+    }
+    const preset = presetCategory ? category(presetCategory) : null;
+    if (preset && refs.outCategories.includes(preset)) {
+      state.category_id = preset.id;
+      if (preset.object_rule === 'hidden' || preset.car_field) state.object_id = null;
+    }
   }
 
   function wallet(id) { return refs?.walletById.get(id) ?? created.people.find((row) => row.id === id) ?? null; }
@@ -253,29 +320,21 @@ export function renderNewRecord({ view, params, isCurrent }) {
     return rateOn(refs?.rates ?? [], currency, date);
   }
 
-  function lastWallet(records, field = 'wallet_id') {
-    return records.find((row) => usable(row[field]))?.[field] ?? null;
-  }
-
   // Defaults of a kind: the last wallet and, for an income, the last source (SPEC §6.2).
   function applyKindDefaults() {
     if (!refs) return;
     const fallback = refs.wallets.find((row) => row.kind === 'money')?.id ?? null;
     if (!state.walletManual) {
       const fromKind = {
-        out: () => lastWallet(refs.expenses),
-        in: () => lastWallet([...refs.incomes, ...refs.bossIns.map((row) => ({ ...row, wallet_id: row.to_wallet_id }))].sort((a, b) => b.number - a.number)),
-        move: () => lastWallet(refs.moves),
-        give: () => lastWallet(refs.gives),
+        out: () => defaultWallet(refs.expenses, usable),
+        in: () => defaultWallet([...refs.incomes, ...refs.bossIns.map((row) => ({ ...row, wallet_id: row.to_wallet_id }))].sort((a, b) => b.number - a.number), usable),
+        move: () => defaultWallet(refs.moves, usable),
+        give: () => defaultWallet(refs.gives, usable),
       }[state.kind];
       state.wallet_id = fromKind() ?? (usable(state.wallet_id) ? state.wallet_id : fallback);
     }
     if (state.kind === 'in' && !state.source) {
-      const lastIncome = refs.incomes[0];
-      const lastBoss = refs.bossIns[0];
-      if (lastBoss && (!lastIncome || lastBoss.number > lastIncome.number)) state.source = BOSS_SOURCE;
-      else state.source = lastIncome?.category_id ?? refs.inSources[0]?.id ?? null;
-      applySource(state.source);
+      applySource(defaultSource({ incomes: refs.incomes, bossIns: refs.bossIns, sources: refs.inSources, hasBoss: Boolean(refs.boss) }));
     }
   }
 
@@ -341,12 +400,49 @@ export function renderNewRecord({ view, params, isCurrent }) {
     return null;
   }
 
+  // Names typed in this form, by the ids the chips use for them.
+  function pendingNames() {
+    const map = new Map();
+    for (const rows of Object.values(created)) for (const row of rows) map.set(row.id, { name: row.name });
+    return map;
+  }
+
+  // The RecordDraft of what the form shows (plan 4.0).
+  function draft() {
+    return buildDraft({
+      ...state,
+      id: editId,
+      ...typedValues(state, { rateOnDate: rateRowOn, rateTyped: state.rateTyped }),
+    }, { pending: pendingNames(), bossId: refs.boss?.id ?? null });
+  }
+
+  // The balance of a wallet × currency at the end of a date, from the store's records
+  // (deleted ones skipped); remembered until the store answers again. null while the
+  // store has not answered: no minus lines, and «Сохранить» does not wait.
+  function balanceAt() {
+    if (!storeRecords) return null;
+    return (walletId, currency, date, { excludeId = null } = {}) => {
+      const key = `${walletId}|${currency}|${date}|${excludeId ?? ''}`;
+      if (!balances.has(key)) {
+        if (balances.size > 64) balances.clear();
+        balances.set(key, balanceOf(storeRecords, walletId, currency, date, { excludeId }));
+      }
+      return balances.get(key);
+    };
+  }
+
+  // SPEC §7.2 for the draft, as ledger.js will check it: { errors, warnings }.
+  function check() {
+    return checkRecord(draft(), { today, refs: refs.all, balanceAt: balanceAt(), excludeId: editId });
+  }
+
   // Actions ---------------------------------------------------------------------------
 
   function press(key) {
     const target = state.target;
     const options = target === 'qty' ? { decimals: 3 } : target === 'rate' ? { decimals: 4, maxWhole: 6 } : undefined;
     state.typed[target] = pressKey(state.typed[target], key, options);
+    if (target === 'rate') state.rateTyped = true;
     if (state.flash === target) state.flash = null;
     renderMoney();
     if (target === 'qty') renderDetails();
@@ -376,10 +472,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function setKind(kind) {
-    if (!kind || kind === state.kind) return;
+    // An edit never changes the kind (delete and enter anew, plan D6).
+    if (!kind || kind === state.kind || mode === 'edit' || waiting) return;
     Object.assign(state, {
-      kind, debt: false, category_id: null, party_id: null, object_id: null, car_id: null, purpose_id: null, tag_ids: [], source: null,
-      to_wallet_id: null, to_currency: state.currency, categoryOpen: false, flash: null, walletManual: false,
+      kind, debt: false, category_id: null, party_id: null, object_id: kind === 'out' ? state.objectManual : null, car_id: null, purpose_id: null,
+      tag_ids: [], source: null, to_wallet_id: null, to_currency: state.currency, categoryOpen: false, flash: null, walletManual: false,
     });
     state.typed.to_amount = '';
     state.typed.qty = '';
@@ -394,12 +491,19 @@ export function renderNewRecord({ view, params, isCurrent }) {
     renderAll();
   }
 
+  // The object for a category: none where the category has no object (or takes a car's).
+  function objectFor(categoryId, id) {
+    const cat = category(categoryId);
+    return cat && (cat.object_rule === 'hidden' || cat.car_field) ? null : id ?? null;
+  }
+
   // A recent combination: who, object, for what, with its category and wallet. A
-  // wallet chosen by hand stays (SPEC §6.2); tags are not taken.
+  // wallet chosen by hand stays (SPEC §6.2), so does the object of the object card's
+  // «+»; tags are not taken.
   function applyCombo(record) {
     state.category_id = record.category_id;
     state.party_id = record.party_id;
-    state.object_id = record.object_id;
+    state.object_id = state.objectManual ? objectFor(record.category_id, state.objectManual) : record.object_id;
     state.car_id = record.car_id;
     state.purpose_id = record.purpose_id;
     if (!state.walletManual && usable(record.wallet_id)) state.wallet_id = record.wallet_id;
@@ -413,7 +517,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
       applyCombo(last);
       return;
     }
-    Object.assign(state, { party_id: partyId, category_id: null, object_id: null, car_id: null, purpose_id: null, categoryOpen: true });
+    Object.assign(state, {
+      party_id: partyId, category_id: null, object_id: state.objectManual, car_id: null, purpose_id: null, categoryOpen: true,
+    });
   }
 
   function applySource(source) {
@@ -429,13 +535,15 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function chooseWallet(field, title) {
-    const items = [...refs.wallets, ...created.people].map((row) => ({
-      id: row.id, label: row.name, group: row.kind === 'person' ? 'Люди' : null,
-    }));
+    const items = [
+      ...[...refs.wallets, ...created.people].map((row) => ({ id: row.id, label: row.name, group: row.kind === 'person' ? 'Люди' : null })),
+      ...refs.archivedWallets.map((row) => ({ id: row.id, label: row.name, group: 'В архиве' })),
+    ];
     openPicker({ title, items, selectedId: state[field] }).then((id) => {
       if (!id || typeof id !== 'string') return;
       state[field] = id;
       if (field === 'wallet_id') state.walletManual = true;
+      if (state.flash === 'wallet' || state.flash === 'to_wallet') state.flash = null;
       renderAll();
     });
   }
@@ -451,28 +559,59 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function setCurrency(field, code) {
     state[field] = code;
-    if (field === 'currency') state.typed.rate = '';
+    if (field === 'currency') {
+      state.typed.rate = '';
+      state.rateTyped = false;
+    }
     if (field === 'to_currency' || sameCurrencyMove()) state.typed.to_amount = '';
   }
 
-  // A name from the full list or a new one typed in the search. Stage 1 keeps a new
-  // name in the form only.
-  function pickName({ title, items, list, createLabel = 'Добавить', makeRow }) {
-    return openPicker({ title, items, canCreate: true, createLabel, autofocus: true }).then((result) => {
+  // A row from the full list, a new name typed in the search (kept in the form until
+  // «Сохранить»), or an extra row (the «за что» split). → the chosen id or null.
+  function pickName({
+    title, items, list, createLabel = 'Добавить', makeRow, canCreate = true, normalize = normalizeName, extraRows = null,
+  }) {
+    return openPicker({
+      title, items, canCreate, createLabel, autofocus: true, normalize, extraRows,
+    }).then((result) => {
       if (!result) return null;
       if (typeof result === 'string') return result;
-      const row = { id: `new-${crypto.randomUUID()}`, ...makeRow(result.create.trim()) };
+      if (result.split) {
+        appendNote(result.split.note);
+        return result.split.id;
+      }
+      const name = cleanName(result.create);
+      if (!name) return null;
+      // The same name typed twice in one form is one row.
+      const twin = created[list].find((row) => normalize(row.name) === normalize(name));
+      if (twin) return twin.id;
+      const row = { id: `new-${crypto.randomUUID()}`, ...makeRow(name), pending: true };
       created[list].push(row);
       return row.id;
     });
   }
 
+  function appendNote(text) {
+    const note = cleanName(text);
+    if (!note) return;
+    state.note = (state.note.trim() ? `${state.note.trim()} ${note}` : note).slice(0, LIMITS.note);
+    noteInput.value = state.note;
+  }
+
+  // A picker row of a directory with other spellings (кто, «за что», метки).
+  function nameItem(row) {
+    return { id: row.id, label: row.name, aliases: row.aliases ?? [] };
+  }
+
   function chooseParty(title = 'Кто') {
-    const items = [...refs.parties, ...created.parties].map((row) => ({ id: row.id, label: row.name })).sort((a, b) => a.label.localeCompare(b.label, 'ru'));
-    pickName({ title, items, list: 'parties', makeRow: (name) => ({ name }) }).then((id) => {
+    const items = [...refs.parties, ...created.parties].map(nameItem).sort((a, b) => a.label.localeCompare(b.label, 'ru'));
+    pickName({
+      title, items, list: 'parties', normalize: normalizeParty, makeRow: (name) => ({ name: name.slice(0, LIMITS.name) }),
+    }).then((id) => {
       if (!id) return;
       if (state.kind === 'out') applyParty(id);
       else state.party_id = id;
+      if (state.flash === 'party') state.flash = null;
       state.keypadOpen = false;
       renderAll();
     });
@@ -482,10 +621,16 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const items = refs.objects.map((row) => ({ id: row.id, label: row.name, group: row.status === 'done' ? 'Завершённые' : null }));
     openPicker({ title: 'Объект', items, selectedId: state.object_id }).then((id) => {
       if (!id || typeof id !== 'string') return;
-      state.object_id = id;
+      setObject(id);
       state.keypadOpen = false;
       renderAll();
     });
+  }
+
+  function setObject(id) {
+    state.object_id = id;
+    if (state.objectManual && id) state.objectManual = id;
+    if (state.flash === 'object') state.flash = null;
   }
 
   function chooseCar() {
@@ -493,6 +638,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     openPicker({ title: 'Машина', items, selectedId: state.car_id }).then((id) => {
       if (!id || typeof id !== 'string') return;
       state.car_id = id;
+      if (state.flash === 'object') state.flash = null;
       state.keypadOpen = false;
       renderAll();
     });
@@ -506,14 +652,27 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function choosePurpose() {
     const categories = purposeCategories();
     const ids = new Set(categories.map((row) => row.id));
-    const items = [...refs.purposes, ...created.purposes]
-      .filter((row) => ids.has(row.category_id) || (!row.category_id && !state.category_id))
-      .map((row) => ({ id: row.id, label: row.name, group: categories.length > 1 ? category(row.category_id)?.short : null }));
+    const rows = refs.purposes.filter((row) => ids.has(row.category_id));
+    const items = [...rows, ...created.purposes.filter((row) => ids.has(row.category_id) || (!row.category_id && !state.category_id))]
+      .map((row) => ({ ...nameItem(row), group: categories.length > 1 ? category(row.category_id)?.short : null }));
+    // A new «за что» belongs to the chosen category; a refund picks an existing one.
+    const canCreate = state.kind === 'out' && Boolean(state.category_id);
     pickName({
-      title: 'За что', items, list: 'purposes', createLabel: 'Новое', makeRow: (name) => ({ name, category_id: state.category_id }),
+      title: 'За что',
+      items,
+      list: 'purposes',
+      createLabel: 'Новое',
+      canCreate,
+      makeRow: (name) => ({ name: name.slice(0, LIMITS.name), category_id: state.category_id }),
+      // «Бетон М300» → «Бетон» + «М300» in the note (SPEC §8.1 «Разделение», example J).
+      extraRows: (query) => {
+        const split = splitPurpose(rows, query);
+        return split ? [{ label: `${split.row.name} + в заметку «${split.note}»`, testid: 'purpose-split', value: { split: { id: split.row.id, note: split.note } } }] : [];
+      },
     }).then((id) => {
       if (!id) return;
       setPurpose(id);
+      if (state.flash === 'purpose') state.flash = null;
       state.keypadOpen = false;
       renderAll();
     });
@@ -526,12 +685,15 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (state.kind === 'out' && owner && owner !== state.category_id) {
       state.category_id = owner;
       state.categoryOpen = false;
+      state.object_id = objectFor(owner, state.object_id ?? state.objectManual);
     }
   }
 
   function chooseTag() {
-    const items = [...refs.tags, ...created.tags].map((row) => ({ id: row.id, label: row.name }));
-    pickName({ title: 'Метка', items, list: 'tags', createLabel: 'Новая метка', makeRow: (name) => ({ name: name.slice(0, 30) }) }).then((id) => {
+    const items = [...refs.tags, ...created.tags].map(nameItem);
+    pickName({
+      title: 'Метка', items, list: 'tags', createLabel: 'Новая метка', makeRow: (name) => ({ name: name.slice(0, LIMITS.tag) }),
+    }).then((id) => {
       if (!id) return;
       if (!state.tag_ids.includes(id)) state.tag_ids.push(id);
       state.keypadOpen = false;
@@ -541,9 +703,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function choosePerson() {
     const items = [...refs.people, ...created.people].map((row) => ({ id: row.id, label: row.name }));
-    pickName({ title: 'Кому выдать', items, list: 'people', createLabel: 'Добавить человека', makeRow: (name) => ({ name, kind: 'person' }) }).then((id) => {
+    pickName({
+      title: 'Кому выдать', items, list: 'people', createLabel: 'Добавить человека', makeRow: (name) => ({ name: name.slice(0, LIMITS.name), kind: 'person' }),
+    }).then((id) => {
       if (!id) return;
       state.to_wallet_id = id;
+      if (state.flash === 'person') state.flash = null;
       state.keypadOpen = false;
       renderAll();
     });
@@ -560,23 +725,86 @@ export function renderNewRecord({ view, params, isCurrent }) {
     });
   }
 
-  function save() {
-    const gap = missing();
-    if (gap) {
-      // Shows what is missing instead of doing nothing.
-      if (gap.field === 'amount' || gap.field === 'rate' || gap.field === 'to_amount') {
-        state.flash = gap.field;
-        openKeypad(gap.field);
-        return;
-      }
-      state.flash = gap.field;
-      state.keypadOpen = false;
-      if (gap.field === 'category') state.categoryOpen = true;
-      renderAll();
-      reveal(view.querySelector(`[data-field="${gap.field}"]`));
+  // Shows a field that stops «Сохранить» (decision 5): the keypad for an amount or the
+  // rate, else the field highlighted and scrolled above the dock.
+  function showProblem(field) {
+    const target = field === 'to_wallet' && state.kind === 'give' ? 'person' : field;
+    if (KEYPAD_FIELDS.has(target)) {
+      state.flash = target;
+      openKeypad(target);
       return;
     }
-    toast(SAVE_LATER);
+    state.flash = target;
+    state.keypadOpen = false;
+    if (target === 'category' || (target === 'wallet' && state.kind === 'out' && !state.debt && !view.querySelector('[data-field="wallet"]'))) {
+      state.categoryOpen = true;
+    }
+    renderAll();
+    if (target === 'note') noteInput.focus();
+    else reveal(view.querySelector(`[data-field="${target}"]`));
+  }
+
+  // The first refusal of checkRecord the form's own hints do not cover (a «за что» of
+  // another category, a debt without «кто», a stale row…), shown like them.
+  function refusal() {
+    const [error] = check().errors;
+    return error ? { field: error.field, hint: error.message } : null;
+  }
+
+  async function save() {
+    if (saving || !refs || waiting) return;
+    const gap = missing() ?? refusal();
+    if (gap) {
+      showProblem(gap.field);
+      return;
+    }
+    const payload = draft();
+    saving = true;
+    renderDock();
+    let result;
+    try {
+      result = await saveDraft(payload, { today, balanceAt: balanceAt() });
+    } catch (error) {
+      saving = false;
+      // The form stays open with everything typed (SPEC §6.2); the reason in a toast.
+      const failure = toLedgerError(error);
+      toast(failure.message);
+      if (!isCurrent()) return;
+      if (failure.field && (KEYPAD_FIELDS.has(failure.field) || view.querySelector(`[data-field="${failure.field}"]`))) showProblem(failure.field);
+      else renderDock();
+      return;
+    }
+    // The window closes after the write (SPEC §6.2), then the toast with «Отменить».
+    if (isCurrent()) goBack('/');
+    announce(result);
+  }
+
+  function announce({ record, before, created: made }) {
+    const undo = (run) => () => run().catch((error) => toast(toLedgerError(error).message));
+    if (mode === 'edit') {
+      if (!before) toast('Без изменений');
+      else toast(`Изменено: № ${record.number}`, { actionLabel: 'Отменить', onAction: undo(() => undoUpdate(before, { after: record })) });
+      return;
+    }
+    toast(toastText(record, refsWith(made)), {
+      actionLabel: 'Отменить', onAction: undo(() => deleteRecord(record.id, { reason: 'Отменено' })),
+    });
+  }
+
+  // Refs with the rows saveDraft just created, so the toast names a new «кто».
+  function refsWith(made) {
+    const { all } = refs;
+    const plus = (rows, extra) => [...rows, ...extra.filter(Boolean)];
+    return makeRefs({
+      wallets: plus(all.wallets, [made?.person]),
+      categories: all.categories,
+      purposes: plus(all.purposes, [made?.purpose]),
+      parties: plus(all.parties, [made?.party]),
+      objects: all.objects,
+      tags: plus(all.tags, made?.tags ?? []),
+      loans: all.loans,
+      rates: all.rates,
+    });
   }
 
   // Keeps a node above the dock (the keypad and «Сохранить» cover the bottom).
@@ -630,7 +858,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function renderHead() {
     modeBox.replaceChildren();
-    if (state.kind === 'out') {
+    if (state.kind === 'out' && !waiting) {
       const option = (debt, label) => el('button', {
         class: `nr-mode-option${state.debt === debt ? ' selected' : ''}`,
         type: 'button',
@@ -653,14 +881,20 @@ export function renderNewRecord({ view, params, isCurrent }) {
     dateButton.replaceChildren(el('span', {}, label));
     dateButton.insertAdjacentHTML('beforeend', CHEVRON);
 
-    kindsBar.replaceChildren(...KINDS.map((kind) => el('button', {
-      class: `segment${state.kind === kind.key ? ' selected' : ''}`,
-      type: 'button',
-      role: 'radio',
-      'aria-checked': String(state.kind === kind.key),
-      'data-testid': `kind-${kind.key}`,
-      onClick: () => setKind(kind.key),
-    }, kind.label)));
+    kindsBar.replaceChildren(...KINDS.map((kind) => {
+      const selected = !waiting && state.kind === kind.key;
+      // An edit shows its kind; the others cannot be chosen (plan D6).
+      const locked = mode === 'edit' && !selected;
+      return el('button', {
+        class: `segment${selected ? ' selected' : ''}`,
+        type: 'button',
+        role: 'radio',
+        'aria-checked': String(selected),
+        'aria-disabled': locked ? 'true' : null,
+        'data-testid': `kind-${kind.key}`,
+        onClick: () => setKind(kind.key),
+      }, kind.label);
+    }));
   }
 
   function amountBox({ target, typed, currency, label = null, sub = [], extra = null, testid, mirror = null }) {
@@ -694,7 +928,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       // Before a digit is typed the rate in use stays, greyed: ≈ is still worked out
       // from it. A no-break space: a plain one is lost at the edge of a flex item.
       const shown = state.typed.rate ? displayTyped(state.typed.rate) : info.rate ? formatRate(info.rate) : '0';
-      text = [el('span', {}, 'по\u00A0'), el('span', { class: `nr-rate-typed${state.typed.rate ? '' : ' empty'}` }, shown),
+      text = [el('span', {}, 'по '), el('span', { class: `nr-rate-typed${state.typed.rate ? '' : ' empty'}` }, shown),
         active && el('span', { class: 'nr-caret small', 'aria-hidden': 'true' })];
     } else if (info.rate) {
       text = [`по ${formatRate(info.rate)}${info.from ? ` от ${formatDate(info.from)}` : ''}`];
@@ -709,7 +943,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       'data-target': 'rate',
       'aria-label': 'Курс',
       onClick: () => openKeypad('rate'),
-    }, ...text, kgs > 0 && info.rate && el('span', { class: 'nr-rate-kgs' }, `\u00A0· ≈\u00A0${formatMoney(kgs, 'KGS')}`));
+    }, ...text, kgs > 0 && info.rate && el('span', { class: 'nr-rate-kgs' }, ` · ≈ ${formatMoney(kgs, 'KGS')}`));
   }
 
   function wordsLine() {
@@ -722,17 +956,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // Currencies of the wallet: used ones, сом first; the rest under «Ещё…» (SPEC §6.2).
   function currencyChips(field, walletId) {
-    const used = recentKeys(refs?.live ?? [], (row) => {
-      if (row.wallet_id === walletId) return row.currency;
-      if (row.to_wallet_id === walletId) return row.to_currency;
-      return null;
-    }, CURRENCIES.length);
-    const codes = ['KGS', ...used.filter((code) => code !== 'KGS')].slice(0, CURRENCY_CHIPS);
-    // A wallet with no history has only сом: add the chosen currency, never replace сом.
-    if (!codes.includes(state[field])) {
-      if (codes.length < CURRENCY_CHIPS) codes.push(state[field]);
-      else codes[codes.length - 1] = state[field];
-    }
+    const codes = currencyCodes(refs?.live ?? [], walletId, state[field], CURRENCY_CHIPS);
     return [
       ...codes.map((code) => chip({
         label: symbolOf(code),
@@ -753,7 +977,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const row = wallet(state[field]);
     const side = prefix === 'из' ? 'Откуда' : 'Куда';
     const node = el('button', {
-      class: `chip nr-chip nr-wallet${state.flash === field || (field === 'to_wallet_id' && state.flash === 'to_wallet') ? ' invalid' : ''}`,
+      class: `chip nr-chip nr-wallet${state.flash === field || (field === 'wallet_id' && state.flash === 'wallet') || (field === 'to_wallet_id' && state.flash === 'to_wallet') ? ' invalid' : ''}`,
       type: 'button',
       'data-testid': testid,
       'data-field': field === 'wallet_id' ? 'wallet' : 'to_wallet',
@@ -805,7 +1029,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function renderQuick() {
-    if (!refs) {
+    if (!refs || waiting) {
       quick.replaceChildren();
       return;
     }
@@ -819,8 +1043,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function quickOut() {
-    const combos = frequentKeys(refs.expenses.filter(offeredCombo), (row) => `${row.party_id}|${row.object_id}|${row.car_id}|${row.purpose_id}|${row.category_id}`,
-      RECENT_CHIPS, refs.cutoff);
+    const combos = recentCombos(refs.expenses, { limit: RECENT_CHIPS, cutoff: refs.cutoff, offered: offeredCombo });
     const recent = combos.map(({ record }) => {
       const who = party(record.party_id);
       const where = record.car_id ? wallet(record.car_id)?.name : object(record.object_id)?.name;
@@ -838,9 +1061,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
       });
     });
     const shownParties = new Set(combos.map(({ record }) => record.party_id));
-    const whoIds = recentKeys(refs.expenses, (row) => (offeredParty(row.party_id) && !shownParties.has(row.party_id) ? row.party_id : null), WHO_CHIPS);
-    if (state.party_id && !whoIds.includes(state.party_id) && !shownParties.has(state.party_id)) whoIds.unshift(state.party_id);
-    const who = whoIds.slice(0, WHO_CHIPS).map((id) => chip({
+    const ids = whoIds(refs.expenses, {
+      limit: WHO_CHIPS, offered: offeredParty, exclude: shownParties, selected: state.party_id,
+    });
+    const who = ids.map((id) => chip({
       label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
       onClick: choose(() => applyParty(id)),
     }));
@@ -859,28 +1083,39 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function quickIn() {
+    // An edit of an income whose category is no longer a shown source keeps it as a chip.
+    const shown = [...refs.inSources];
+    const current = state.source !== BOSS_SOURCE ? category(state.source) : null;
+    if (current && !shown.includes(current)) shown.push(current);
+    // An edit keeps its kind (SPEC §7.3): «Шеф дал» is a move, the other sources are incomes,
+    // so an edit cannot cross between them — the same lock as the kinds row (plan D6).
+    const editSide = mode === 'edit' ? (state.source === BOSS_SOURCE ? 'boss' : 'in') : null;
+    const sourceChip = (side, { onClick, ...options }) => {
+      const locked = editSide !== null && editSide !== side;
+      const node = chip({ ...options, onClick: locked ? () => {} : onClick });
+      if (locked) node.setAttribute('aria-disabled', 'true');
+      return node;
+    };
     const sources = [
-      ...refs.inSources.map((row) => chip({
-        label: row.name, selected: state.source === row.id, testid: `source-${row.code}`, onClick: choose(() => applySource(row.id)),
+      ...shown.map((row) => sourceChip('in', {
+        label: row.name, selected: state.source === row.id, testid: `source-${row.code ?? row.id}`, onClick: choose(() => applySource(row.id)),
       })),
-      refs.boss && chip({ label: 'Шеф дал', selected: state.source === BOSS_SOURCE, testid: 'source-boss', onClick: choose(() => applySource(BOSS_SOURCE)) }),
+      refs.boss && sourceChip('boss', { label: 'Шеф дал', selected: state.source === BOSS_SOURCE, testid: 'source-boss', onClick: choose(() => applySource(BOSS_SOURCE)) }),
     ].filter(Boolean);
     const groups = [chipGroup({ label: 'Откуда деньги', chips: sources, testid: 'sources', field: 'source', invalid: state.flash === 'source' })];
     const source = category(state.source);
     if (state.source === BOSS_SOURCE) {
-      groups.push(el('p', { class: 'nr-line' }, `Из кошелька «${refs.boss.name}» в «${wallet(state.wallet_id)?.name ?? '…'}», запишется в «Должны шефу».`));
+      groups.push(el('p', { class: 'nr-line' }, `Из кошелька «${refs.boss?.name ?? 'Шеф'}» в «${wallet(state.wallet_id)?.name ?? '…'}», запишется в «Должны шефу».`));
     } else if (source && source.code !== 'accounting') {
-      let ids;
       const offered = (id) => (offeredParty(id) ? id : null);
-      if (source.code === 'loan') ids = recentKeys(refs.loans.slice().reverse(), (row) => offered(row.party_id), WHO_CHIPS);
-      else if (source.code === 'supplier_refund') ids = recentKeys(refs.expenses, (row) => (category(row.category_id)?.party_required ? offered(row.party_id) : null), WHO_CHIPS);
-      else ids = recentKeys(refs.incomes.filter((row) => row.category_id === source.id), (row) => offered(row.party_id), WHO_CHIPS);
+      const ids = source.code === 'supplier_refund'
+        ? recentKeys(refs.expenses, (row) => (category(row.category_id)?.party_required ? offered(row.party_id) : null), WHO_CHIPS)
+        : recentKeys(refs.incomes.filter((row) => row.category_id === source.id), (row) => offered(row.party_id), WHO_CHIPS);
       if (state.party_id && !ids.includes(state.party_id)) ids.unshift(state.party_id);
       const who = ids.slice(0, WHO_CHIPS).map((id) => chip({
         label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
         onClick: choose(() => { state.party_id = id; }),
       }));
-      const loan = source.code === 'loan' && state.party_id ? refs.loans.find((row) => row.party_id === state.party_id) : null;
       groups.push(chipGroup({
         label: 'Кто дал',
         chips: who,
@@ -890,17 +1125,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
         field: 'party',
         invalid: state.flash === 'party',
       }));
-      if (source.code === 'loan' && state.party_id) {
-        groups.push(el('p', { class: 'nr-line' }, loan ? `Добавится к займу: ${partyLabel(party(state.party_id)?.name ?? '')}, ${loanTerms(loan)}` : 'Новый заём: условия — на этапе 5'));
-      }
     }
     return groups;
-  }
-
-  function loanTerms(loan) {
-    if (loan.interest === 'month') return `${String(loan.rate_bp / 100).replace('.', ',')} % в месяц`;
-    if (loan.interest === 'fixed') return loan.fixed_amount ? `сверху ${formatMoney(loan.fixed_amount, loan.currency)}` : 'сумма сверху';
-    return 'без процентов';
   }
 
   function quickMove() {
@@ -922,6 +1148,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
           Object.assign(state, { wallet_id: from, to_wallet_id: to, currency, to_currency: toCurrency, walletManual: true });
           state.typed.to_amount = '';
           state.typed.rate = '';
+          state.rateTyped = false;
         }),
       });
     });
@@ -935,7 +1162,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       const ib = order.indexOf(b.id);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     }).slice(0, PEOPLE_CHIPS);
-    if (state.to_wallet_id && !people.some((row) => row.id === state.to_wallet_id)) people.unshift(wallet(state.to_wallet_id));
+    if (state.to_wallet_id && !people.some((row) => row.id === state.to_wallet_id) && wallet(state.to_wallet_id)) people.unshift(wallet(state.to_wallet_id));
     return [chipGroup({
       label: 'Кому',
       chips: people.map((row) => chip({
@@ -963,8 +1190,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
       onClick: choose(() => {
         if (state.category_id !== row.id) {
           state.category_id = row.id;
-          if (purpose(state.purpose_id)?.category_id !== row.id) state.purpose_id = null;
-          if (row.object_rule === 'hidden') state.object_id = null;
+          const current = purpose(state.purpose_id);
+          // A «за что» typed in this form is not saved yet: it moves with the category.
+          if (current?.pending) current.category_id = row.id;
+          else if (current?.category_id !== row.id) state.purpose_id = null;
+          state.object_id = objectFor(row.id, state.object_id ?? state.objectManual);
         }
         state.categoryOpen = false;
       }),
@@ -995,7 +1225,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const rule = state.kind === 'out' ? category()?.object_rule : category(state.source)?.object_rule;
     const chips = ids.map((id) => chip({
       label: shortName(object(id)?.name ?? ''), title: object(id)?.name, selected: state.object_id === id, testid: 'object',
-      onClick: choose(() => { state.object_id = state.object_id === id && rule !== 'required' ? null : id; }),
+      onClick: choose(() => setObject(state.object_id === id && rule !== 'required' ? null : id)),
     }));
     return cardGroup({
       label: 'Объект',
@@ -1011,6 +1241,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const chips = refs.cars.slice(0, OBJECT_CHIPS).map((row) => chip({
       label: row.name, title: row.car?.title, selected: state.car_id === row.id, testid: 'car', onClick: choose(() => { state.car_id = row.id; }),
     }));
+    if (state.car_id && !refs.cars.slice(0, OBJECT_CHIPS).some((row) => row.id === state.car_id) && wallet(state.car_id)) {
+      const row = wallet(state.car_id);
+      chips.push(chip({ label: row.name, title: row.car?.title, selected: true, testid: 'car', onClick: choose(() => {}) }));
+    }
     return cardGroup({
       label: 'Машина', chips: [...chips, moreChip(() => chooseCar(), { testid: 'car-more' })], testid: 'cars', field: 'object', invalid: state.flash === 'object',
     });
@@ -1038,33 +1272,39 @@ export function renderNewRecord({ view, params, isCurrent }) {
       }),
     }));
     return cardGroup({
-      label: 'За что', chips: [...chips, moreChip(() => choosePurpose(), { label: 'Ещё…', testid: 'purpose-more', ariaLabel: 'Поиск: за что' })], testid: 'purposes',
+      label: 'За что',
+      chips: [...chips, moreChip(() => choosePurpose(), { label: 'Ещё…', testid: 'purpose-more', ariaLabel: 'Поиск: за что' })],
+      testid: 'purposes',
+      field: 'purpose',
+      invalid: state.flash === 'purpose',
     });
   }
 
   function tagGroup() {
     // Tags of this party and «за что», then the frequent ones over 60 days of entry (SPEC §8.2).
-    const related = refs.live.filter((row) => (state.party_id && row.party_id === state.party_id) || (state.purpose_id && row.purpose_id === state.purpose_id));
-    const tagKeys = (rows) => {
-      const keys = [];
-      for (const row of rows) for (const id of row.tag_ids ?? []) if (!keys.includes(id) && tag(id) && !tag(id).archived) keys.push(id);
-      return keys;
-    };
-    const counts = new Map();
-    for (const row of refs.live) {
-      if (Date.parse(row.created_at) < refs.cutoff) continue;
-      for (const id of row.tag_ids ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
-    }
-    const frequent = [...counts.keys()].filter((id) => tag(id)).sort((a, b) => counts.get(b) - counts.get(a));
-    const ids = [...new Set([...tagKeys(related), ...frequent, ...refs.tags.map((row) => row.id)])].slice(0, TAG_CHIPS);
-    for (const id of state.tag_ids) if (!ids.includes(id)) ids.push(id);
+    const ids = tagIds({
+      live: refs.live,
+      partyId: state.party_id,
+      purposeId: state.purpose_id,
+      activeIds: refs.tags.map((row) => row.id),
+      active: (id) => Boolean(refs.tagById.get(id)) && !refs.tagById.get(id).archived,
+      cutoff: refs.cutoff,
+      selected: state.tag_ids,
+      limit: TAG_CHIPS,
+    });
     const chips = ids.map((id) => chip({
       label: tag(id)?.name ?? '', selected: state.tag_ids.includes(id), testid: 'tag',
       onClick: choose(() => {
         state.tag_ids = state.tag_ids.includes(id) ? state.tag_ids.filter((item) => item !== id) : [...state.tag_ids, id];
       }),
     }));
-    return cardGroup({ label: 'Метки', chips: [...chips, moreChip(() => chooseTag(), { label: '+ метка', testid: 'tag-add', ariaLabel: 'Добавить метку' })], testid: 'tags' });
+    return cardGroup({
+      label: 'Метки',
+      chips: [...chips, moreChip(() => chooseTag(), { label: '+ метка', testid: 'tag-add', ariaLabel: 'Добавить метку' })],
+      testid: 'tags',
+      field: 'tags',
+      invalid: state.flash === 'tags',
+    });
   }
 
   function summaryRow() {
@@ -1099,7 +1339,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function renderDetails() {
-    if (!refs) {
+    if (!refs || waiting) {
       details.replaceChildren();
       return;
     }
@@ -1127,11 +1367,34 @@ export function renderNewRecord({ view, params, isCurrent }) {
     details.replaceChildren(card, noteInput);
   }
 
+  // Warnings of SPEC §7.2 (plan 2.3): lines above «Сохранить» that never block it — two
+  // at most (one while the keypad is open, cut to a line), then «и ещё N». With the
+  // keypad open a warning with an amount shows it whole after a short lead that may be
+  // cut («Наличные в минус на 12.03.2023: −$2 500»); the full text is its title.
+  function renderWarnings(warnings) {
+    const room = state.keypadOpen ? 1 : WARNINGS_SHOWN;
+    const shown = warnings.slice(0, room);
+    const more = warnings.length - shown.length;
+    warningsBox.hidden = shown.length === 0;
+    dock.classList.toggle('has-warnings', shown.length > 0);
+    warningsBox.replaceChildren(...shown.map((warning, index) => {
+      const short = state.keypadOpen && warning.amount;
+      return el('p', { class: 'nr-warning', 'data-testid': 'warning', 'data-code': warning.code, title: short ? warning.message : null },
+        el('span', { class: 'nr-warning-text' }, short ? `${warning.lead} ` : warning.message),
+        short && el('span', { class: 'nr-warning-amount', 'data-testid': 'warning-amount' }, warning.amount),
+        index === shown.length - 1 && more > 0 && el('span', { class: 'nr-warning-more', 'data-testid': 'warning-more' }, `и ещё ${more}`));
+    }));
+  }
+
   function renderDock() {
     keypad.hidden = !state.keypadOpen;
     dock.classList.toggle('open', state.keypadOpen);
-    const gap = refs ? missing() : { hint: 'Загрузка…' };
-    saveButton.setAttribute('aria-disabled', String(Boolean(gap)));
+    const ready = Boolean(refs) && !waiting;
+    const result = ready && amountMinor() > 0 ? check() : null;
+    const [error] = result?.errors ?? [];
+    const gap = !ready ? { hint: 'Загрузка…' } : missing() ?? (error ? { hint: error.message } : null);
+    renderWarnings(result?.warnings ?? []);
+    saveButton.setAttribute('aria-disabled', String(Boolean(gap) || saving));
     saveButton.textContent = gap ? gap.hint : 'Сохранить';
   }
 }

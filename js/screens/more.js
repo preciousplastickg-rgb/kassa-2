@@ -3,6 +3,7 @@
 // Items of later stages («Проверить», «Займы», «Машины», …) appear with their stage.
 import { getSettings } from '../db.js';
 import { updateSettings } from '../ledger.js';
+import { getRecords } from '../store.js';
 import { applyPlusSide, applyTheme } from '../theme.js';
 import { el } from '../ui/dom.js';
 import { badge } from '../ui/icons.js';
@@ -104,6 +105,9 @@ export function renderMore({ view, isCurrent }) {
     applyPlusSide(value);
   });
 
+  // «Удалённые» (stage 3) goes right after it once the store says something is deleted.
+  const backupCard = menu(null, [link('Бэкап и восстановление', '#/backup', 'more-backup', ['backup', 'blue'])]);
+
   view.replaceChildren(
     el('header', { class: 'page-head' }, el('h1', {}, 'Ещё')),
     menu('Справочники', [
@@ -115,7 +119,7 @@ export function renderMore({ view, isCurrent }) {
       link('Метки', '#/dir/tags', 'more-tags', ['tag', 'brown']),
     ]),
     menu(null, [link('Курсы', '#/rates', 'more-rates', ['rate', 'green'])]),
-    menu(null, [link('Бэкап и восстановление', '#/backup', 'more-backup', ['backup', 'blue'])]),
+    backupCard,
     menu('Настройки', [
       action('Компания', 'more-company', ['briefcase', 'gray'], editCompany, { value: company }),
       action('Тема', 'more-theme', ['list', 'gray', MOON], editTheme, { value: theme }),
@@ -130,5 +134,12 @@ export function renderMore({ view, isCurrent }) {
     if (!isCurrent()) return;
     settings = row ?? null;
     show();
+  }).catch(showError);
+
+  // «Удалённые» only when some record is deleted: the records in memory (js/store.js),
+  // no scan of IndexedDB on every visit; «Ещё» shows at once without the row.
+  getRecords().then((records) => {
+    if (!isCurrent() || !records.some((record) => record.deleted_at)) return;
+    backupCard.after(menu(null, [link('Удалённые', '#/deleted', 'more-deleted', ['trash', 'gray'])]));
   }).catch(showError);
 }

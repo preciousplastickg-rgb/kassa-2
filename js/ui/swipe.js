@@ -49,6 +49,8 @@ export function attachSwipes(view, {
     const touch = event.touches[0];
     if (browserEdgeSwipe && (touch.clientX < EDGE_PX || touch.clientX > innerWidth - EDGE_PX)) return;
     if (blockedBy(event.target, view)) return;
+    // A record row has its own swipes (js/ui/swipe-row.js); the left 24 px stay the screen's.
+    if (touch.clientX > EDGE_PX && event.target.closest?.('[data-swipe-row]')) return;
     gesture = { x: touch.clientX, y: touch.clientY, state: 'pending', allowed: allowed(), samples: [] };
   }, { passive: true });
 
@@ -74,7 +76,7 @@ export function attachSwipes(view, {
       document.activeElement?.blur?.();
       view.classList.add('swiping');
     }
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     const raw = touch.clientX - gesture.x;
     const { back, prev, next } = gesture.allowed;
     const free = raw > 0 ? back || prev : next;

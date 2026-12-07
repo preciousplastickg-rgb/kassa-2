@@ -1114,6 +1114,20 @@ button.bar-row[aria-expanded="true"] .bar-label { font-weight: 600; }
 /* The last row scrolls out from under «+» (it covers 16–72 px above the menu). */
 body:not(.focused) #view { padding-bottom: 88px; }
 
+/* record rows (stage 3): js/ui/record-row.js, one row for every list of records */
+.rec-row { width: 100%; min-height: 56px; display: flex; align-items: center; gap: 12px; padding: 9px 0; text-align: left; color: var(--ink); }
+.rec-row + .rec-row { border-top: .5px solid var(--line); }
+.rec-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rec-title, .rec-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rec-title { font-size: 16px; }
+.rec-sub { font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.rec-amount { flex: none; max-width: 58%; text-align: right; font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.rec-amount.rec-long { font-size: 14px; }
+.rec-in { color: var(--accent); }
+.rec-out { color: var(--ink); }
+.rec-move { color: var(--transfer); }
+button.rec-row:active { background: var(--accent-soft); box-shadow: -16px 0 0 var(--accent-soft), 16px 0 0 var(--accent-soft); }
+
 /* ==== Theme chosen in Ещё → Тема (SPEC §6.5) ====
    <html data-theme="light|dark"> set by the early script of index.html and js/theme.js
    overrides the phone's setting. Copies of every colour token of the :root blocks

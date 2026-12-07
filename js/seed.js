@@ -447,8 +447,9 @@ export function buildDemo({ today = todayIso() } = {}) {
   // Exchanges write the rate they imply into `rates` on their date (SPEC §4.3); car
   // moves do not. Registered in date order before any record is priced.
   const isCar = (row) => row?.kind === 'car';
+  // A deleted exchange has no rate row (stage-3 plan 4.2.1).
   const exchanges = specs
-    .filter((spec) => spec.kind === 'move' && spec.to_currency !== spec.currency && !isCar(spec.wallet))
+    .filter((spec) => spec.kind === 'move' && spec.to_currency !== spec.currency && !isCar(spec.wallet) && !isCar(spec.to) && !spec.deleted)
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   for (const spec of exchanges) {
     if (spec.to_currency === 'KGS') {
@@ -491,9 +492,10 @@ export function buildDemo({ today = todayIso() } = {}) {
     lastMs = Math.max(Date.parse(morning(spec.entered)), lastMs + 60000);
     const createdAt = new Date(lastMs).toISOString();
     const deletedAt = spec.deleted ? new Date(lastMs + 15 * 60000).toISOString() : null;
-    if (spec.rateRow) Object.assign(spec.rateRow, { created_at: createdAt, updated_at: createdAt });
+    const id = newId();
+    if (spec.rateRow) Object.assign(spec.rateRow, { record_id: id, created_at: createdAt, updated_at: createdAt });
     return {
-      id: newId(),
+      id,
       number: index + 1,
       date: spec.date,
       kind: spec.kind,

@@ -18,6 +18,9 @@ const waiters = []; // the history.go() whose popstate has not arrived yet
 let traversals = 0; // history.go() calls queued or in flight
 let chain = Promise.resolve();
 let idle = [];
+// The address a screen asked for (replaceParams) while a sheet was open: only the sheet's
+// entry got it, not the screen's entry under it. { key, url } until the sheet is gone.
+let wanted = null;
 
 function newKey() {
   return crypto.randomUUID().slice(0, 8);
@@ -69,6 +72,17 @@ function leave() {
   guard = null;
 }
 
+// Gives the entry under a closed sheet the address the screen asked for meanwhile, so
+// «‹ Назад» to it, a tab tap and a reload show the same filters.
+function restoreWanted() {
+  if (!wanted || wanted.key !== entry?.key) return;
+  if (location.href !== wanted.url) {
+    history.replaceState(entry, '', wanted.url);
+    shownUrl = location.href;
+  }
+  if (!entry.overlay) wanted = null;
+}
+
 function closeOverlaysAbove(level) {
   while (overlays.length > level) {
     const overlay = overlays.pop();
@@ -81,7 +95,10 @@ function closeOverlaysAbove(level) {
 function dropOverlays() {
   const pushed = overlays.filter((overlay) => overlay.pushed).length;
   closeOverlaysAbove(0);
-  if (pushed > 0) traverse(-pushed);
+  if (pushed > 0) {
+    traverse(-pushed);
+    whenIdle(restoreWanted);
+  }
 }
 
 async function confirmLeave() {
@@ -111,6 +128,7 @@ function onPop() {
     // Same screen: the back button closed a sheet.
     closeOverlaysAbove(state.overlay ?? 0);
     entry = state;
+    restoreWanted();
     return;
   }
   if (guard?.() && !bypassGuard) {
@@ -226,11 +244,16 @@ export function switchTab(path, { direction = 'fade', offset = 0 } = {}) {
       if (currentHashPath() !== '/') history.replaceState(entry, '', '#/');
     } else {
       if (depth > 1) await traverse(-(depth - 1));
+      // From a nested screen back onto the root of the same tab: the root keeps its
+      // address (journal filters, period, search; objects month). Stage-3 plan 2.1, D19.
+      // Its entry stays too, so the shell puts back its scroll.
+      const keepAddress = depth > 1 && currentHashPath().split('?')[0] === path;
       // From home the tab goes on top; otherwise it takes the place of the tab there.
       const onHome = entry.depth === 0 && currentHashPath() === '/';
-      const state = onHome ? { key: newKey(), depth: 1, parent: entry.key } : { key: newKey(), depth: entry.depth, parent: entry.parent };
+      const state = keepAddress ? entry
+        : onHome ? { key: newKey(), depth: 1, parent: entry.key } : { key: newKey(), depth: entry.depth, parent: entry.parent };
       if (onHome) history.pushState(state, '', `#${path}`);
-      else history.replaceState(state, '', `#${path}`);
+      else history.replaceState(state, '', keepAddress ? location.hash : `#${path}`);
       entry = state;
     }
     show(direction, { offset });
@@ -269,7 +292,10 @@ export function pushOverlay(onPop) {
     if (!overlay.active) return;
     overlay.active = false;
     overlays.splice(overlays.indexOf(overlay), 1);
-    if (overlay.pushed) traverse(-1);
+    if (overlay.pushed) {
+      traverse(-1);
+      whenIdle(restoreWanted);
+    }
   };
 }
 
@@ -285,5 +311,6 @@ export function replaceParams(path, params) {
   whenIdle(() => {
     history.replaceState(entry, '', `#${path}${query ? `?${query}` : ''}`);
     shownUrl = location.href;
+    wanted = entry?.overlay ? { key: entry.key, url: location.href } : null;
   });
 }

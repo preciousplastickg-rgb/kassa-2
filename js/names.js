@@ -61,6 +61,41 @@ function looksSimilar(a, b) {
 
 const isArchived = (row) => row.archived === true || row.status === 'done';
 
+// Characters normalizeName turns into spaces: the words of a typed text are the runs between them.
+const SEPARATORS = '\\s«»"\'„“”‘’‚‹›`´.,;:!?()[\\]{}\\-‐‑‒–—−_/\\\\';
+const WORD = new RegExp(`[^${SEPARATORS}]+`, 'g');
+const LEADING_SEPARATORS = new RegExp(`^[${SEPARATORS}]+`);
+
+// SPEC §8.1 «Разделение», example J. rows: «за что» of one scope (archived ones are
+// skipped). The longest row whose norm is a whole-word prefix of the typed norm and
+// shorter than it: «Бетон М300» → { row: «Бетон», note: 'М300' } (note = the rest of the
+// typed text as typed, trimmed). An exact match (norm or alias) or no prefix → null.
+export function splitPurpose(rows, text) {
+  const typed = normalizeName(text);
+  if (!typed) return null;
+  const active = (rows ?? []).filter((row) => !isArchived(row));
+  if (active.some((row) => normsOf(row, normalizeName).includes(typed))) return null;
+  let best = null;
+  for (const row of active) {
+    const norm = row.norm ?? normalizeName(row.name);
+    if (!norm || !typed.startsWith(`${norm} `)) continue;
+    if (!best || norm.length > best.norm.length) best = { row, norm };
+  }
+  if (!best) return null;
+  // Skip as many typed words as the row's norm has, keep the rest as it was typed.
+  const words = best.norm.split(' ').length;
+  const source = String(text);
+  let end = 0;
+  let seen = 0;
+  for (const match of source.matchAll(WORD)) {
+    seen += 1;
+    end = match.index + match[0].length;
+    if (seen === words) break;
+  }
+  const note = source.slice(end).replace(LEADING_SEPARATORS, '').trim();
+  return note ? { row: best.row, note } : null;
+}
+
 // SPEC §8.1 «похоже на». rows: candidates of the same scope, archived included.
 // same: a row whose norm or one of whose aliases equals the norm of name (active rows
 // win over archived ones); similar: up to 3 other rows (active first) where one norm

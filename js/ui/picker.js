@@ -1,12 +1,19 @@
-import { matchItems } from './combo.js';
+import { normalizeName } from '../names.js';
+import { matchItems, sameItem } from './combo.js';
 import { el } from './dom.js';
 import { openSheet } from './sheet.js';
 
-// Picker with search; recently used rows go first. items: { id, label, sub?, group? }.
-// Resolves to an id, to { create: name } for a new record, or to undefined.
+// Picker with search; recently used rows go first. items: { id, label, sub?, group?,
+// aliases? } (aliases: other spellings, searched like the label). Resolves to an id, to
+// { create: name } for a new record, to the `value` of an extra row, or to undefined.
 // autofocus opens the keyboard at once: for pickers that are mostly typed into.
+// normalize: the comparison form of a name (normalizeParty for «кто»): a typed name
+// equal to an item's label or alias is that item — it goes first and no «create» row
+// is offered (SPEC §8.1). extraRows(query) → [{ label, testid?, value }]: rows shown
+// between the found ones and the «create» row (the form's «Бетон + в заметку «М300»»).
 export function openPicker({
   title, items, recentIds = [], selectedId = null, searchPlaceholder = 'Поиск', canCreate = false, createLabel = 'Создать', autofocus = false,
+  normalize = normalizeName, extraRows = null,
 }) {
   return new Promise((resolve) => {
     const list = el('div', { class: 'picker-list' });
@@ -44,14 +51,18 @@ export function openPicker({
     }
 
     function typedRows(query) {
-      const found = matchItems(items, query);
       const name = query.trim();
-      const known = items.some((item) => item.label.toLowerCase() === name.toLowerCase());
-      const create = canCreate && !known && el('button', {
-        class: 'picker-row picker-create', type: 'button', onClick: () => sheet.close({ create: name }),
+      const same = sameItem(items, name, normalize);
+      const found = matchItems(items, query).filter((item) => item !== same);
+      // The row the typed name is goes first, so Enter takes it instead of creating a twin.
+      const shown = same ? [same, ...found] : found;
+      const extras = (extraRows?.(name) ?? []).map((extra) => el('button', {
+        class: 'picker-row picker-extra', type: 'button', 'data-testid': extra.testid ?? null, onClick: () => sheet.close(extra.value),
+      }, el('span', { class: 'picker-label' }, extra.label)));
+      const create = canCreate && !same && name && el('button', {
+        class: 'picker-row picker-create', type: 'button', 'data-testid': 'picker-create', onClick: () => sheet.close({ create: name }),
       }, el('span', { class: 'picker-label' }, `${createLabel} «${name}»`));
-      // An exact-looking match goes first, so Enter takes it instead of creating a twin.
-      return found.length > 0 ? [...section(null, found), create] : [create];
+      return [...section(null, shown), ...extras, create];
     }
 
     function allRows() {

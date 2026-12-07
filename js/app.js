@@ -15,10 +15,13 @@ import {
 import { renderCurrencyRates, renderRates } from './screens/rates.js';
 import { clearStartDraft, renderStart, renderWelcome } from './screens/first-run.js';
 import { renderHome } from './screens/home.js';
-import { renderJournal } from './screens/journal.js';
+import { renderJournal, renderRecords } from './screens/journal.js';
+import { renderRecord } from './screens/record.js';
+import { renderDeleted } from './screens/deleted.js';
 import { renderMore } from './screens/more.js';
 import { renderNewRecord } from './screens/new-record.js';
 import { renderObjects } from './screens/objects.js';
+import { renderObject } from './screens/object.js';
 import { renderReports } from './screens/reports.js';
 import { renderRestore } from './screens/restore.js';
 import { applyPlusSide, applyTheme } from './theme.js';
@@ -31,7 +34,11 @@ import { forgetScreens, peek, restoreScroll, startTransition } from './ui/transi
 const ROUTES = {
   '/': { render: renderHome, nav: 'home' },
   '/journal': { render: renderJournal, nav: 'journal' },
+  '/records': { render: renderRecords, nav: (p) => p.get('tab') ?? 'journal' },
+  '/record': { render: renderRecord, nav: (p) => p.get('tab') ?? 'journal' },
+  '/deleted': { render: renderDeleted, nav: 'more' },
   '/objects': { render: renderObjects, nav: 'objects' },
+  '/object': { render: renderObject, nav: (p) => p.get('tab') ?? 'objects' },
   '/reports': { render: renderReports, nav: 'reports' },
   '/more': { render: renderMore, nav: 'more' },
   '/new': { render: renderNewRecord, nav: null, modal: true },
@@ -107,10 +114,12 @@ function showRoute(direction = 'none', key = null, { offset = 0 } = {}) {
   view.scrollTop = 0;
   actions.style.transform = '';
   actions.replaceChildren();
+  // A nested list or card highlights the tab of its stack (`tab` in its address).
+  const navKey = typeof route.nav === 'function' ? route.nav(params) : route.nav;
   // No menu and no «+» before the first launch is finished, whatever the route.
-  document.body.classList.toggle('focused', route.nav === null || !started);
+  document.body.classList.toggle('focused', navKey === null || !started);
   for (const link of nav.querySelectorAll('a')) {
-    const active = link.dataset.nav === route.nav;
+    const active = link.dataset.nav === navKey;
     link.classList.toggle('active', active);
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');

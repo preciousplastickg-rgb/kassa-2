@@ -1,17 +1,19 @@
 // Directories under Ещё (SPEC §5, §8.3; stage 2 plan 2.4, 2.5): Кошельки, Люди, Кто,
 // Объекты, Метки, and the card of one row (dir-categories.js uses it for «за что»).
+// Stage 3 (plan 2.9): «Объединить с…» in the card of кто, «за что» and метки.
 // Screens never write to the database themselves: every change goes through dict.js
 // or ledger.js (invariant 4), and a screen re-renders only while it is still shown.
 import { SERVICE_CATEGORY_CODES, db, getSettings } from '../db.js';
 import {
   LIMITS, UNITS, addEntry, addWallet, archiveEntry, archivedElsewhere, archivedElsewhereText, chipTakenText, chipTwin, deleteEntry,
-  findSimilar, finishObject, isArchived, isDeletable, isLocked,
+  findSimilar, finishObject, isArchived, isDeletable, isLocked, isMergeable, matchesSearch, mergeConfirmText, mergeEntry,
   moveEntry, renameEntry, reopenObject, restoreEntry, scopeRows, unarchiveEntry, updateEntry, whereUsed,
 } from '../dict.js';
 import { addOpenings } from '../ledger.js';
 import { CURRENCIES, currencyInfo, formatDate, formatMoney, todayIso } from '../money.js';
 import { normalizeName } from '../names.js';
 import { replaceParams } from '../nav.js';
+import { confirmSheet } from '../ui/confirm.js';
 import { el } from '../ui/dom.js';
 import { formHead } from '../ui/form.js';
 import { openNameSheet } from '../ui/name-sheet.js';
@@ -266,6 +268,38 @@ export async function unarchiveFlow(table, row) {
   toast(table === 'objects' ? `Снова в работе: «${row.name}»` : `Вернули из архива: «${row.name}»`);
 }
 
+// «Объединить с…» (SPEC §8.3, plan 2.9): pick the main row, confirm (it cannot be
+// undone, so a question instead of «Отменить»), merge. items: the picker rows of the
+// active rows it can go into, read with the card so the picker opens in the tap.
+async function mergeFlow(table, row, items) {
+  const intoId = await openPicker({ title: 'Объединить с…', items });
+  const into = items.find((item) => item.id === intoId);
+  if (!into) return;
+  const usage = await whereUsed(table, row.id);
+  const confirmed = await confirmSheet({
+    title: 'Объединить?',
+    message: mergeConfirmText(row.name, into.label, usage.records),
+    confirmLabel: 'Объединить',
+    cancelLabel: 'Отмена',
+  });
+  if (!confirmed) return;
+  await mergeEntry(table, row.id, into.id);
+  refreshActive();
+  toast(`Объединено: «${row.name}» → «${into.label}»`);
+}
+
+// The rows a row can be merged into: active rows of its scope (кто, метки — the whole
+// list; «за что» — its category), without itself. Aliases let the picker find a row
+// by a name merged into it earlier.
+async function mergeTargets(table, row) {
+  if (!isMergeable(table, row)) return [];
+  const rows = await scopeRows(table, row);
+  return rows
+    .filter((other) => other.id !== row.id && !isArchived(table, other))
+    .sort(byName)
+    .map((other) => ({ id: other.id, label: other.name, aliases: other.aliases ?? [] }));
+}
+
 // Delete an unused row; undo puts the same row back (with a category's «за что»).
 // after: what to do once it is gone (the category screen goes back to the list).
 export async function deleteFlow(table, row, { after = null } = {}) {
@@ -373,7 +407,8 @@ async function cardData(table, id) {
   const usage = deletable ? await whereUsed(table, id) : null;
   const openings = table === 'wallets' ? await walletOpenings(id) : [];
   const place = table === 'wallets' ? await orderPlace(table, row) : null;
-  return { row, deletable, usage, openings, place };
+  const mergeItems = await mergeTargets(table, row);
+  return { row, deletable, usage, openings, place, mergeItems };
 }
 
 function fact(label, value, { action = null, onClick = null, testid = null } = {}) {
@@ -393,7 +428,7 @@ function actionButton(action, label, onClick, { danger = false } = {}) {
 const empty = (text) => el('span', { class: 'entry-empty' }, text);
 
 function cardContent(table, data, { sheet, refill }) {
-  const { row, deletable, usage, openings, place } = data;
+  const { row, deletable, usage, openings, place, mergeItems } = data;
   const archived = isArchived(table, row);
   const locked = isLocked(table, row);
   // A choice that opens another sheet: this one closes first, in the same tap.
@@ -437,6 +472,7 @@ function cardContent(table, data, { sheet, refill }) {
   }
 
   actions.push(actionButton('rename', 'Переименовать', then(() => renameFlow(table, row))));
+  if (mergeItems.length > 0) actions.push(actionButton('merge', 'Объединить с…', then(() => mergeFlow(table, row, mergeItems))));
 
   if (table === 'wallets' && !archived) {
     const have = [...new Set(openings.map((record) => record.currency))];
@@ -586,12 +622,8 @@ const SCREENS = {
   },
 };
 
-// Кто is searched by name, phone and the names merged into it.
-function matches(row, needle) {
-  if (!needle) return true;
-  if (normalizeName(`${row.name} ${row.phone ?? ''}`).includes(needle)) return true;
-  return (row.aliases ?? []).some((alias) => normalizeName(alias).includes(needle));
-}
+// Кто is searched by name, phone and the names merged into it (dict.matchesSearch).
+const matches = matchesSearch;
 
 function renderDirectory(key, { view, params, isCurrent }) {
   const spec = SCREENS[key];

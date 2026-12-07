@@ -1,0 +1,117 @@
+/* «Журнал», nested record lists, the record card and «Удалённые» (stage 3, builder E).
+   Classes jr-* (journal), rc-* (record card, deleted), swipe-* (js/ui/swipe-row.js).
+   Colours only via tokens of css/app.css. */
+
+/* Header with the search button; the search field under it. */
+.jr-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: var(--tap); }
+.jr-search-open { color: var(--accent); margin-right: -10px; }
+.jr-icon { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.jr-search { display: flex; align-items: center; gap: 4px; margin-top: -10px; }
+.jr-search[hidden] { display: none; }
+.jr-search-input { flex: 1; min-width: 0; font-size: 16px; }
+.jr-search-close { margin-right: -10px; color: var(--ink-2); }
+.jr-found { color: var(--ink-2); font-size: 15px; margin-top: -10px; }
+.jr-found[hidden] { display: none; }
+
+/* Chips wrap to the next line (never a carousel). */
+.jr-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -10px; }
+.jr-chips[hidden] { display: none; }
+.jr-chip { max-width: 100%; min-height: var(--tap); padding: 0 14px; font-size: 15px; }
+
+/* Days: the title and the day's total above a white block of rows. */
+.jr-list { display: flex; flex-direction: column; gap: 18px; }
+.jr-list:empty { display: none; }
+.jr-day-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 0 16px 6px; }
+.jr-day-title { font-size: 14px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.jr-day-total { min-width: 0; font-size: 14px; color: var(--ink-2); font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+.jr-day-rows { background: var(--surface); border-radius: var(--radius); clip-path: inset(0 round var(--radius)); }
+.jr-sentinel { height: 1px; margin-top: -12px; }
+.jr-sentinel[hidden] { display: none; }
+.jr-empty { padding: 4px 4px 0; }
+
+/* Swipe rows: the record row slides over its action. */
+.swipe-row { position: relative; overflow: hidden; touch-action: pan-y; background: var(--surface); }
+.swipe-row + .swipe-row::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 0;
+  top: 0;
+  z-index: 2;
+  border-top: .5px solid var(--line);
+  pointer-events: none;
+}
+.swipe-row > .rec-row { position: relative; z-index: 1; padding-left: 16px; padding-right: 16px; background: var(--surface); }
+.swipe-row > .rec-row + .rec-row { border-top: 0; }
+.swipe-row > .rec-row:active {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface);
+  box-shadow: none;
+}
+.swipe-row.dragging > .rec-row, .swipe-row.open > .rec-row { background: var(--surface); box-shadow: none; }
+.swipe-action {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 0;
+  display: flex;
+  align-items: center;
+  font-size: 15px;
+  font-weight: 600;
+}
+.swipe-action[hidden] { display: none; }
+.swipe-at-right { justify-content: flex-end; }
+.swipe-at-left { justify-content: flex-start; }
+.swipe-label { width: 88px; text-align: center; }
+.swipe-danger { background: var(--danger); color: var(--on-color); }
+.swipe-accent { background: var(--accent); color: var(--accent-ink); }
+
+/* Totals at the bottom of the list. */
+.jr-totals .row { min-height: 48px; padding: 9px 0; }
+.jr-total-label { flex: none; }
+.jr-total-value { flex: 1; min-width: 0; text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.jr-total-foot { gap: 12px; }
+.jr-total-count { flex: 1; color: var(--ink-2); font-size: 15px; font-variant-numeric: tabular-nums; }
+.jr-excel { flex: none; min-height: var(--tap); padding: 0 20px; border-radius: 12px; background: var(--surface-2); color: var(--accent); font-size: 16px; }
+
+/* Sheets: period, «Фильтры», Excel. */
+.jr-option-sub { margin-left: auto; min-width: 0; font-size: 14px; font-weight: 400; color: var(--ink-2); text-align: right; overflow-wrap: anywhere; }
+.jr-filters { gap: 14px; padding: 6px 0 4px; }
+.jr-filter-group { display: flex; flex-direction: column; background: var(--surface); border-radius: var(--radius); padding: 0 16px; flex: none; }
+.jr-filter-group > * + * { border-top: .5px solid var(--line); }
+.jr-filter-row, .jr-filter-switch { min-height: 50px; gap: 12px; }
+.jr-filter-row .row-title, .jr-filter-switch .row-title { flex: 1; }
+.jr-filter-value { flex: none; max-width: 55%; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jr-filters-reset { width: 100%; flex: none; }
+.jr-excel-sheet { display: flex; flex-direction: column; gap: 10px; padding: 6px 0 4px; }
+.jr-excel-line { font-size: 16px; overflow-wrap: anywhere; }
+.jr-excel-line.muted { font-size: 14px; color: var(--ink-2); }
+.jr-excel-share { width: 100%; margin-top: 4px; }
+.jr-excel-error { color: var(--danger); font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.jr-excel-error[hidden] { display: none; }
+
+/* Record card. */
+.rc-fact-row { gap: 12px; min-height: 48px; }
+.rc-label { flex: none; width: 96px; color: var(--ink-2); font-size: 15px; }
+.rc-value { flex: 1; min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.rc-value.empty { color: var(--accent); }
+button.rc-fact-row { width: 100%; text-align: left; }
+.rc-action { color: var(--accent); font-size: 17px; font-weight: 400; min-height: 50px; }
+.rc-action.danger { color: var(--danger); }
+.rc-deleted-note { background: var(--warn-soft); color: var(--warn-ink); border-radius: 12px; padding: 10px 14px; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.rc-history-list .rc-history { padding: 10px 0; font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; }
+
+/* «Удалённые»: the record row over the full width (who it was for is readable), «Вернуть»
+   on its own line under the amount. */
+.rc-deleted-row { display: flex; flex-wrap: wrap; align-items: center; padding-bottom: 6px; }
+.rc-deleted-row + .rc-deleted-row { border-top: .5px solid var(--line); }
+.rc-deleted-row > .rec-row { flex: 1 0 100%; min-width: 0; padding-bottom: 2px; }
+.rc-restore { flex: none; margin-left: auto; color: var(--accent); }
+/* The deletion line («Удалена 07.12.2026 · Дубль») is the point of this list: it wraps
+   between words. */
+.rc-deleted-row .rec-sub { white-space: normal; overflow-wrap: break-word; }
+/* .icon-button sets display: the hidden search button must still go away. */
+.jr-search-open[hidden] { display: none; }
+/* The field has its own ✕ next to it: no second clear button inside. */
+.jr-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }

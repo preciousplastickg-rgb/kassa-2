@@ -1,0 +1,37 @@
+/* «Объекты» and the object card (SPEC §6.4, stage-3 plan 2.8). Tokens of css/app.css
+   only, light and dark; every control at least 44 px; long names wrap, sums never cut. */
+
+/* «‹ Декабрь 2026 ›» */
+.obj-month { display: grid; grid-template-columns: var(--tap) 1fr var(--tap); align-items: center; margin: -4px -6px 0; }
+.obj-month-prev { grid-column: 1; color: var(--accent); }
+.obj-month-next { grid-column: 3; color: var(--accent); }
+.obj-month-next[hidden] { display: none; }
+.obj-month-label-main { grid-column: 2; text-align: center; font-size: 17px; font-weight: 600; }
+.obj-month-icon { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.obj-month-prev .obj-month-icon { transform: rotate(180deg); }
+
+.obj-body { display: flex; flex-direction: column; gap: 18px; }
+.obj-body:empty { display: none; }
+.obj-empty { padding: 0 4px; }
+
+/* A row: the name and its all-time line on the left, the month's costs on the right. */
+.obj-row .row-main { flex: 1 1 auto; }
+.obj-row-title { overflow-wrap: anywhere; }
+.obj-row .row-sub { font-variant-numeric: tabular-nums; }
+.obj-none { color: var(--ink-2); }
+.obj-month-cost { flex: none; max-width: 52%; text-align: right; font-variant-numeric: tabular-nums; }
+.obj-month-label { display: block; font-size: 13px; color: var(--ink-2); }
+.obj-month-sum { font-weight: 600; white-space: nowrap; }
+.obj-row-sum { flex: none; max-width: 50%; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
+
+/* The card: a number in every row opens its records. */
+.obj-sub[hidden] { display: none; }
+.obj-sub { text-align: center; margin-top: -8px; }
+.obj-fact .obj-fact-label { flex: none; font-weight: 400; color: var(--ink-2); }
+.obj-fact-value { flex: 1 1 auto; min-width: 0; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
+.obj-actions { padding-top: 0; padding-bottom: 0; }
+.obj-actions .list-action { color: var(--accent); }
+.obj-actions li + li > .list-action { border-top: .5px solid var(--line); }
+
+/* «Завершённые (N)»: the folded list of css/dirs.css, rows as above. */
+.obj-done > .rows { padding: 2px 14px; }
