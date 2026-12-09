@@ -618,6 +618,18 @@ html:not([data-keyboard]) .sheet-panel :focus-visible { outline: none; }
 .picker-sub { color: var(--ink-2); font-size: 13px; }
 .picker-create { color: var(--accent); background: var(--accent-soft); }
 .picker-empty { color: var(--ink-2); padding: 12px 0; }
+/* «Добавить сразу» (SPEC §6.2): long names wrap, never scroll sideways; the line under
+   the search says why a name cannot be added; a create row that is writing is dimmed. */
+.picker-label { overflow-wrap: anywhere; }
+.picker-note { margin: 6px 2px 0; font-size: 13px; line-height: 18px; color: var(--ink-2); overflow-wrap: anywhere; }
+.picker-note.error { color: var(--danger); font-weight: 500; }
+.picker-note[hidden] { display: none; }
+.picker-create[aria-disabled="true"] { color: var(--ink-3); }
+.picker-row.busy { color: var(--ink-3); }
+.picker-similar .picker-sub { color: var(--ink-2); }
+/* «+ Категория» of «Откуда деньги» locked in an edit of «Шеф дал», like the locked chips. */
+.chip-group-action[aria-disabled="true"] { color: var(--ink-3); }
+.chip-group-action[aria-disabled="true"]:active { opacity: 1; }
 
 .confirm { display: flex; flex-direction: column; gap: 8px; padding-bottom: 4px; }
 .confirm-amount { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }

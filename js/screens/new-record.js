@@ -1,8 +1,9 @@
 // New record — SPEC §6.2, the approved look of docs/design/ (its 9 decisions stay), and
 // since stage 3 the one form that writes: a new record, an edit (`/new?id=`), «Повторить»
 // (`/new?repeat=`), a preset object (`/new?object=`) or category (`/new?category=`) and
-// a kind (`/new?kind=out|in|move|give`). Every write goes through save.js saveDraft
-// (one transaction with the names typed here, stage-3 plan 2.3, 4.3); the checks of
+// a kind (`/new?kind=out|in|move|give`). A name typed in «Ещё…» of a list field is
+// written at «Добавить» by dict.js (SPEC §6.2 «Добавить сразу», inline-add plan 2) and
+// stays even if the form is closed; save.js saveDraft writes the record. The checks of
 // SPEC §7.2 come live from ledger.js checkRecord: refusals in «Сохранить», warnings as
 // lines above it. The ranking of chips is js/form-chips.js.
 //
@@ -15,16 +16,21 @@ import { PURPOSE_CODES, SERVICE_CATEGORY_CODES, db } from '../db.js';
 import { balanceAt as balanceOf } from '../debts.js';
 import { canEditInForm, partyLabel, toastText } from '../describe.js';
 import {
+  BOSS_SOURCE_LABEL, addCar, addFromForm, archivedElsewhereText, bossSourceTaken, chipTakenText, chipTwin, movePurpose,
+} from '../dict.js';
+import {
   BOSS_SOURCE, WINDOW_MS, buildDraft, currencyCodes, defaultSource, defaultWallet, formFromRecord, frequentKeys, recentCombos,
   recentKeys, sourceCategories, tagIds, typedValues, whoIds,
 } from '../form-chips.js';
-import { checkRecord, deleteRecord, toLedgerError, undoUpdate } from '../ledger.js';
+import {
+  LedgerError, checkRecord, deleteRecord, toLedgerError, undoUpdate,
+} from '../ledger.js';
 import {
   CURRENCIES, RATE_ONE, addDays, amountInWords, computeRates, currencyInfo, daysBetween, formatDate, formatMoney, formatRate, parseAmount,
   parseRate, rateOn, todayIso,
 } from '../money.js';
 import {
-  LIMITS, cleanName, normalizeName, normalizeParty, shortName, splitPurpose,
+  LIMITS, cleanName, findSimilar, normalizeName, normalizeParty, shortName, splitPurpose,
 } from '../names.js';
 import { goBack } from '../nav.js';
 import { makeRefs } from '../refs.js';
@@ -58,6 +64,21 @@ const WORDS_FROM_KGS = 100000 * 100; // amount in words from 100 000 сом
 const STALE_RATE_DAYS = 31;
 const WARNINGS_SHOWN = 2; // lines above «Сохранить» (one while the keypad is open), then «и ещё N»
 const LEAVE_TO = '/journal'; // a record the form cannot open goes back to the journal
+// «Добавить сразу» (SPEC §6.2, inline-add plan 2.5): dict.js refusals shown in the
+// picker's note line; any other failure is a toast and the picker stays.
+const INLINE_CODES = new Set([
+  'name-empty', 'name-long', 'name-taken', 'name-archived', 'chip-taken', 'boss-name', 'boss-exists', 'service-category', 'service-purpose',
+  'need-object', 'not-found',
+]);
+// Categories the app sets itself, never added in the form: ledger.js SERVICE_OUT /
+// SERVICE_IN (not exported there; dict.js mirrors them the same way).
+const SERVICE_CODES = { out: new Set(['opening', 'adjustment', 'loan_interest']), in: new Set(['opening', 'adjustment', 'car_income', 'loan']) };
+const BOSS_NORM = normalizeName('Шеф');
+const LONG_NAME = `Не длиннее ${LIMITS.name} знаков`;
+const LONG_TAG = `Метка — не длиннее ${LIMITS.tag} знаков`;
+const SERVICE_CATEGORY = 'Эту категорию приложение ставит само';
+const SERVICE_PURPOSE = 'Это «за что» приложение ставит само';
+const WALLET_NAME_TAKEN = 'Такое имя уже есть у кошелька';
 
 const PENCIL = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>';
 const CHEVRON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
@@ -108,10 +129,21 @@ export function renderNewRecord({ view, params, isCurrent }) {
     categoryOpen: false,
     flash: null,
   };
-  // Names typed in this form (кто, «за что», метки, люди): only here until «Сохранить»,
-  // which creates them together with the record (SPEC §6.2 «Этап 3»). Closing creates nothing.
-  const created = { parties: [], purposes: [], tags: [], people: [] };
+  // The directories as read (and as rows added here return them): refs are derived from
+  // them, so a row added in «Ещё…» is in every list at once (plan 2.5).
+  let tables = null;
+  let readRecords = [];
   let refs = null;
+  // Writes of «Добавить» and moves of an added «за что» still running: «Сохранить» waits.
+  const inflight = new Set();
+  // «За что» rows this form created (not taken, not revived): unused, they follow the
+  // category (SPEC §6.2, plan 2.6). dbCategory: where each one is in the database.
+  const addedHere = new Set();
+  const dbCategory = new Map();
+  let moveChain = Promise.resolve();
+  let queuedMoves = 0;
+  // «Возвращено из архива: «…»», shown when the picker that brought the row back closes.
+  let notice = null;
   let waiting = mode !== 'new'; // the record of an edit or «Повторить» is not read yet
   let saving = false;
   let storeRecords = null; // every record (js/store.js) for the minus warning; null until read
@@ -217,6 +249,31 @@ export function renderNewRecord({ view, params, isCurrent }) {
       db.loans.toArray(),
       recordId ? db.records.get(recordId) : null,
     ]);
+    tables = {
+      wallets, categories, parties, objects, purposes, tags, rates, loans,
+    };
+    readRecords = records;
+    return deriveRefs(tables, records, record ?? null);
+  }
+
+  // A row written by «Добавить» (or a moved / merged «за что») into the form's tables:
+  // replaced by id or appended, removeId dropped; every list is derived again, so a row
+  // back from the archive leaves «В архиве» by itself.
+  function acceptRow(table, row, { removeId = null } = {}) {
+    if (!tables || !row) return;
+    const rows = tables[table].filter((item) => item.id !== removeId);
+    const index = rows.findIndex((item) => item.id === row.id);
+    if (index >= 0) rows[index] = row;
+    else rows.push(row);
+    tables = { ...tables, [table]: rows };
+    refs = deriveRefs(tables, readRecords, refs?.record ?? null);
+  }
+
+  // Everything the form uses, from the raw tables and the newest records. Pure.
+  function deriveRefs(raw, records, record) {
+    const {
+      wallets, categories, parties, objects, purposes, tags, rates, loans,
+    } = raw;
     const live = records.filter((row) => !row.deleted_at);
     // Refs of ledger.js (archived rows included) for checkRecord, describe.js and the toast.
     const all = makeRefs({ wallets, categories, purposes, parties, objects, tags, loans, rates });
@@ -229,6 +286,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const sources = sourceCategories(categories);
     const sourceIds = new Set(sources.map((row) => row.id));
     return {
+      tables: raw,
       all,
       record: record ?? null,
       live,
@@ -300,12 +358,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
     }
   }
 
-  function wallet(id) { return refs?.walletById.get(id) ?? created.people.find((row) => row.id === id) ?? null; }
+  function wallet(id) { return refs?.walletById.get(id) ?? null; }
   function category(id = state.category_id) { return refs?.categoryById.get(id) ?? null; }
-  function party(id) { return refs?.partyById.get(id) ?? created.parties.find((row) => row.id === id) ?? null; }
+  function party(id) { return refs?.partyById.get(id) ?? null; }
   function object(id) { return refs?.objectById.get(id) ?? null; }
-  function purpose(id) { return refs?.purposeById.get(id) ?? created.purposes.find((row) => row.id === id) ?? null; }
-  function tag(id) { return refs?.tagById.get(id) ?? created.tags.find((row) => row.id === id) ?? null; }
+  function purpose(id) { return refs?.purposeById.get(id) ?? null; }
+  function tag(id) { return refs?.tagById.get(id) ?? null; }
   function usable(id) { return Boolean(id && refs?.wallets.some((row) => row.id === id)); }
   // Stage 2 archives rows and finishes objects: chips built from past records skip them
   // (they stay reachable through «Ещё…»).
@@ -400,20 +458,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
     return null;
   }
 
-  // Names typed in this form, by the ids the chips use for them.
-  function pendingNames() {
-    const map = new Map();
-    for (const rows of Object.values(created)) for (const row of rows) map.set(row.id, { name: row.name });
-    return map;
-  }
-
-  // The RecordDraft of what the form shows (plan 4.0).
+  // The RecordDraft of what the form shows (plan 4.0). Every id is a real row: names are
+  // written at «Добавить» (SPEC §6.2 «Добавить сразу»).
   function draft() {
     return buildDraft({
       ...state,
       id: editId,
       ...typedValues(state, { rateOnDate: rateRowOn, rateTyped: state.rateTyped }),
-    }, { pending: pendingNames(), bossId: refs.boss?.id ?? null });
+    }, { bossId: refs.boss?.id ?? null });
   }
 
   // The balance of a wallet × currency at the end of a date, from the store's records
@@ -534,18 +586,102 @@ export function renderNewRecord({ view, params, isCurrent }) {
     }
   }
 
-  function chooseWallet(field, title) {
+  // F1 «Откуда» / «Куда» of the wallet chip, F2 «Ещё…» of the card's wallets (card: true),
+  // F3 «Куда» of a transfer. A new wallet or person has the currency of its side.
+  function chooseWallet(field, title, { card = false } = {}) {
     const items = [
-      ...[...refs.wallets, ...created.people].map((row) => ({ id: row.id, label: row.name, group: row.kind === 'person' ? 'Люди' : null })),
+      ...refs.wallets.map((row) => ({ id: row.id, label: row.name, group: row.kind === 'person' ? 'Люди' : null })),
       ...refs.archivedWallets.map((row) => ({ id: row.id, label: row.name, group: 'В архиве' })),
     ];
-    openPicker({ title, items, selectedId: state[field] }).then((id) => {
-      if (!id || typeof id !== 'string') return;
+    const currency = field === 'to_wallet_id' ? state.to_currency : state.currency;
+    openPicker({
+      title,
+      items,
+      selectedId: state[field],
+      creates: [
+        { label: 'Добавить кошелёк', testid: 'picker-create', run: (name) => addInline('wallets', { name, kind: 'money', currency, take: 'any' }) },
+        { label: 'Добавить человека', testid: 'picker-create-person', run: (name) => addInline('wallets', { name, kind: 'person', currency, take: 'any' }) },
+      ],
+      createCheck: (name) => longName(name) ?? bossHint(name),
+      similar: (name) => similarTo(refs.wallets, name).similar.map((row) => ({ id: row.id, label: row.name })),
+    }).then((id) => {
+      flushNotice();
+      if (!id || typeof id !== 'string' || !isCurrent()) return;
       state[field] = id;
       if (field === 'wallet_id') state.walletManual = true;
+      if (card) {
+        // As a tap on a wallet chip of the card: the expense is paid, the keypad folds.
+        state.debt = false;
+        state.keypadOpen = false;
+      }
       if (state.flash === 'wallet' || state.flash === 'to_wallet') state.flash = null;
       renderAll();
     });
+  }
+
+  // «Добавить сразу» (SPEC §6.2, plan 2.5): the row is written by dict.js at once and put
+  // into the form's lists before the id goes back to the picker. → id | { error } | undefined
+  async function addInline(table, fields) {
+    const job = table === 'car' ? addCar(fields) : addFromForm(table, fields);
+    inflight.add(job);
+    try {
+      const { row, taken, revived } = await job;
+      if (!isCurrent()) return row.id; // the form is gone: the row stays, nothing to show
+      acceptRow(table === 'car' ? 'wallets' : table, row);
+      if (table === 'purposes' && !taken && !revived) {
+        addedHere.add(row.id);
+        dbCategory.set(row.id, row.category_id);
+      }
+      // Told once the picker is gone: a toast shown now would go into its dialog and
+      // leave with it (js/ui/toast.js).
+      if (revived) {
+        notice = table === 'objects' ? `Снова в работе: «${row.name}»` : `Возвращено из архива: «${row.car?.title ?? row.name}»`;
+        if (!document.querySelector('dialog[open] .picker')) flushNotice(); // the picker was closed while writing
+      }
+      return row.id;
+    } catch (error) {
+      if (error instanceof LedgerError && INLINE_CODES.has(error.code)) return { error: error.message };
+      if (isCurrent()) toast(error?.message ?? String(error)); // dict.js says «Не получилось добавить: …»
+      return undefined;
+    } finally {
+      inflight.delete(job);
+    }
+  }
+
+  function flushNotice() {
+    if (notice && isCurrent()) toast(notice);
+    notice = null;
+  }
+
+  // createCheck parts (plan 2.2): the same limits, scopes and norms as dict.js, so the
+  // picker never offers what dict.js refuses.
+  function longName(name, table = 'name') {
+    if (table === 'tags') return name.length > LIMITS.tag ? { error: LONG_TAG } : null;
+    return name.length > LIMITS.name ? { error: LONG_NAME } : null;
+  }
+
+  // «Шеф» is never added in the form (plan 2.4); called only when no item is the name.
+  function bossHint(name) {
+    if (normalizeName(name) !== BOSS_NORM) return null;
+    const { boss } = refs;
+    return { hint: boss ? `Кошелёк шефа — «${boss.name}»` : '„Шеф“ добавляется в «Ещё → Справочники → Люди»' };
+  }
+
+  // «Похоже на» rows (SPEC §8.1). findSimilar keeps the first 3 in table order: the
+  // closest ones (one name starts with the other) go first, so «Пример-Бетонн» shows
+  // «ОсОО Пример-Бетон» rather than three other «Пример-…» names.
+  function similarTo(rows, name, { party = false } = {}) {
+    const norm = party ? normalizeParty : normalizeName;
+    const target = norm(name);
+    const close = (row) => [row.norm ?? norm(row.name), ...(row.aliases ?? []).map(norm)]
+      .some((value) => value && (value.startsWith(target) || target.startsWith(value)));
+    return findSimilar([...rows.filter(close), ...rows.filter((row) => !close(row))], name, { party });
+  }
+
+  // An archived row of the scope with that name comes back instead of a new one.
+  function reviveCheck(rows, name, options) {
+    const { same } = findSimilar(rows, name, options);
+    return same?.archived === true ? { revive: same.car?.title ?? same.name } : null;
   }
 
   function chooseCurrency(field) {
@@ -566,28 +702,22 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (field === 'to_currency' || sameCurrencyMove()) state.typed.to_amount = '';
   }
 
-  // A row from the full list, a new name typed in the search (kept in the form until
-  // «Сохранить»), or an extra row (the «за что» split). → the chosen id or null.
+  // A typed picker of a directory (autofocus): a row of the list, a row added at once
+  // («Добавить …», SPEC §6.2 «Добавить сразу») or the «за что» split. → the id or null.
   function pickName({
-    title, items, list, createLabel = 'Добавить', makeRow, canCreate = true, normalize = normalizeName, extraRows = null,
+    title, items, normalize = normalizeName, extraRows = null, creates = null, createCheck = null, similar = null,
   }) {
     return openPicker({
-      title, items, canCreate, createLabel, autofocus: true, normalize, extraRows,
+      title, items, autofocus: true, normalize, extraRows, creates, createCheck, similar,
     }).then((result) => {
-      if (!result) return null;
+      flushNotice();
+      if (!result || !isCurrent()) return null;
       if (typeof result === 'string') return result;
       if (result.split) {
         appendNote(result.split.note);
         return result.split.id;
       }
-      const name = cleanName(result.create);
-      if (!name) return null;
-      // The same name typed twice in one form is one row.
-      const twin = created[list].find((row) => normalize(row.name) === normalize(name));
-      if (twin) return twin.id;
-      const row = { id: `new-${crypto.randomUUID()}`, ...makeRow(name), pending: true };
-      created[list].push(row);
-      return row.id;
+      return null;
     });
   }
 
@@ -603,10 +733,16 @@ export function renderNewRecord({ view, params, isCurrent }) {
     return { id: row.id, label: row.name, aliases: row.aliases ?? [] };
   }
 
+  // F4 «Кто» / «Кто дал».
   function chooseParty(title = 'Кто') {
-    const items = [...refs.parties, ...created.parties].map(nameItem).sort((a, b) => a.label.localeCompare(b.label, 'ru'));
+    const items = refs.parties.map(nameItem).sort((a, b) => a.label.localeCompare(b.label, 'ru'));
     pickName({
-      title, items, list: 'parties', normalize: normalizeParty, makeRow: (name) => ({ name: name.slice(0, LIMITS.name) }),
+      title,
+      items,
+      normalize: normalizeParty,
+      creates: [{ label: 'Добавить', testid: 'picker-create', run: (name) => addInline('parties', { name }) }],
+      createCheck: (name) => longName(name) ?? reviveCheck(refs.all.parties, name, { party: true }),
+      similar: (name) => similarTo(refs.parties, name, { party: true }).similar.map(nameItem),
     }).then((id) => {
       if (!id) return;
       if (state.kind === 'out') applyParty(id);
@@ -617,10 +753,27 @@ export function renderNewRecord({ view, params, isCurrent }) {
     });
   }
 
-  function chooseObject() {
+  // The objects as picker rows: finished ones are chosen as they are, never reopened
+  // (SPEC §6.2 «Архив в форме»). F5 and the car's «Объект машины» add one the same way.
+  function objectPicker(title, selectedId) {
     const items = refs.objects.map((row) => ({ id: row.id, label: row.name, group: row.status === 'done' ? 'Завершённые' : null }));
-    openPicker({ title: 'Объект', items, selectedId: state.object_id }).then((id) => {
-      if (!id || typeof id !== 'string') return;
+    const active = refs.objects.filter((row) => row.status === 'active');
+    return openPicker({
+      title,
+      items,
+      selectedId,
+      creates: [{ label: 'Добавить объект', testid: 'picker-create', run: (name) => addInline('objects', { name }) }],
+      createCheck: (name) => longName(name),
+      similar: (name) => similarTo(active, name).similar.map((row) => ({ id: row.id, label: row.name })),
+    }).then((id) => {
+      flushNotice();
+      return id && typeof id === 'string' && isCurrent() ? id : null;
+    });
+  }
+
+  function chooseObject() {
+    objectPicker('Объект', state.object_id).then((id) => {
+      if (!id) return;
       setObject(id);
       state.keypadOpen = false;
       renderAll();
@@ -633,10 +786,29 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (state.flash === 'object') state.flash = null;
   }
 
+  // Cars are matched by their name and by the title the picker shows (plan 2.3).
+  function carRows(rows) {
+    return rows.map((row) => ({ ...row, aliases: [...(row.aliases ?? []), row.car?.title].filter(Boolean) }));
+  }
+
+  function carItem(row) {
+    const sub = [row.car?.plate_vin, shortName(object(row.car?.object_id)?.name ?? '')].filter(Boolean).join(' · ');
+    return {
+      id: row.id, label: row.car?.title ?? row.name, aliases: [row.name], sub: sub || null,
+    };
+  }
+
+  // F6 «Машина» (a category with a car field, «Авто для бартера»).
   function chooseCar() {
-    const items = refs.cars.map((row) => ({ id: row.id, label: row.car?.title ?? row.name, sub: row.car?.plate_vin }));
-    openPicker({ title: 'Машина', items, selectedId: state.car_id }).then((id) => {
-      if (!id || typeof id !== 'string') return;
+    const allCars = carRows(refs.all.wallets.filter((row) => row.kind === 'car'));
+    pickName({
+      title: 'Машина',
+      items: refs.cars.map(carItem),
+      creates: [{ label: 'Добавить машину', testid: 'picker-create', run: (name) => addCarInline(name, allCars) }],
+      createCheck: (name) => longName(name) ?? reviveCheck(allCars, name),
+      similar: (name) => similarTo(carRows(refs.cars), name).similar.map((row) => carItem(refs.walletById.get(row.id) ?? row)),
+    }).then((id) => {
+      if (!id) return;
       state.car_id = id;
       if (state.flash === 'object') state.flash = null;
       state.keypadOpen = false;
@@ -644,26 +816,58 @@ export function renderNewRecord({ view, params, isCurrent }) {
     });
   }
 
+  // A new car needs its object: the record's object is the car's (ledger.js, SPEC §5
+  // row 7). «Объект машины» opens on top of the car picker; closed without a choice →
+  // no car. An archived car with an object comes back without the step.
+  async function addCarInline(name, allCars) {
+    const { same } = findSimilar(allCars, name);
+    const archived = same?.archived === true ? same : null;
+    if (archived?.car?.object_id) return addInline('car', { name, currency: state.currency });
+    const objectId = await objectPicker('Объект машины', state.objectManual);
+    if (!objectId) return undefined;
+    return addInline('car', { name, object_id: objectId, currency: state.currency });
+  }
+
   function purposeCategories() {
     // A refund from a supplier takes «за что» of the expense categories (SPEC §5).
     return state.kind === 'in' ? refs.outCategories : refs.outCategories.filter((row) => !state.category_id || row.id === state.category_id);
   }
 
+  // F9 «За что». A new one goes to the chosen category; a refund picks an existing one.
+  // «Похоже на» shows the like-named «за что» of the OTHER expense categories (example
+  // J: «ГСМ» typed in «Личное авто» → «ГСМ · Авто бартер»); taking one changes the category.
   function choosePurpose() {
     const categories = purposeCategories();
     const ids = new Set(categories.map((row) => row.id));
     const rows = refs.purposes.filter((row) => ids.has(row.category_id));
-    const items = [...rows, ...created.purposes.filter((row) => ids.has(row.category_id) || (!row.category_id && !state.category_id))]
-      .map((row) => ({ ...nameItem(row), group: categories.length > 1 ? category(row.category_id)?.short : null }));
-    // A new «за что» belongs to the chosen category; a refund picks an existing one.
-    const canCreate = state.kind === 'out' && Boolean(state.category_id);
+    const items = rows.map((row) => ({ ...nameItem(row), group: categories.length > 1 ? category(row.category_id)?.short : null }));
+    const expense = state.kind === 'out';
     pickName({
       title: 'За что',
       items,
-      list: 'purposes',
-      createLabel: 'Новое',
-      canCreate,
-      makeRow: (name) => ({ name: name.slice(0, LIMITS.name), category_id: state.category_id }),
+      creates: expense ? [{ label: 'Добавить', testid: 'picker-create', run: (name) => addInline('purposes', { name, category_id: state.category_id }) }] : null,
+      createCheck: (name) => {
+        if (!state.category_id) return { hint: 'Сначала выберите категорию' };
+        const long = longName(name);
+        if (long) return long;
+        const { same } = findSimilar(refs.all.purposes.filter((row) => row.category_id === state.category_id), name);
+        if (same?.code === PURPOSE_CODES.barterDifference) return { error: SERVICE_PURPOSE };
+        return same?.archived === true ? { revive: same.name } : null;
+      },
+      // The list's own like-named rows first («Бетонн» → «Бетон»: search alone never finds
+      // it), then those of the other expense categories.
+      similar: (name) => {
+        const like = similarTo(rows, name).similar;
+        if (expense && state.category_id) {
+          const others = new Set(refs.outCategories.filter((row) => row.id !== state.category_id).map((row) => row.id));
+          const pool = refs.purposes.filter((row) => others.has(row.category_id));
+          const { same, similar } = similarTo(pool, name);
+          // Every row of that name, not only the first: «ГСМ» is in both car categories (example J).
+          const twins = same ? pool.filter((row) => row !== same && findSimilar([row], name).same) : [];
+          like.push(...[same, ...twins, ...similar].filter(Boolean));
+        }
+        return like.map((row) => ({ ...nameItem(row), sub: category(row.category_id)?.short ?? null }));
+      },
       // «Бетон М300» → «Бетон» + «М300» in the note (SPEC §8.1 «Разделение», example J).
       extraRows: (query) => {
         const split = splitPurpose(rows, query);
@@ -678,33 +882,183 @@ export function renderNewRecord({ view, params, isCurrent }) {
     });
   }
 
-  // «За что» of another category changes the category, except a refund (SPEC §8.1).
+  // «За что» of another category changes the category, except a refund (SPEC §8.1). The
+  // purpose is set first: setCategory then keeps it (it is in that category already).
   function setPurpose(id) {
     state.purpose_id = id;
     const owner = purpose(id)?.category_id;
     if (state.kind === 'out' && owner && owner !== state.category_id) {
-      state.category_id = owner;
+      setCategory(owner);
       state.categoryOpen = false;
-      state.object_id = objectFor(owner, state.object_id ?? state.objectManual);
     }
   }
 
-  function chooseTag() {
-    const items = [...refs.tags, ...created.tags].map(nameItem);
+  // The expense category (a chip, «+ Категория», a «за что» of another category). The
+  // object follows the category's rule; a chosen «за что» of another category goes,
+  // unless this form added it and it is unused: then it moves along (plan 2.6).
+  function setCategory(id) {
+    if (state.category_id === id) return;
+    state.category_id = id;
+    state.object_id = objectFor(id, state.object_id ?? state.objectManual);
+    const chosen = purpose(state.purpose_id);
+    if (!chosen || chosen.category_id === id) return;
+    if (!addedHere.has(chosen.id)) {
+      state.purpose_id = null;
+      return;
+    }
+    moveLocally(chosen.id, id);
+    queueMove(chosen.id);
+  }
+
+  // The form's copy of an added «за что» in a category (the database follows in queueMove).
+  function moveLocally(purposeId, categoryId) {
+    const row = purpose(purposeId);
+    if (row && row.category_id !== categoryId) acceptRow('purposes', { ...row, category_id: categoryId });
+  }
+
+  // Moves of one form run one after another; each one, at its turn, takes the state as
+  // it is then: it moves only the still chosen added «за что», into the current category.
+  function queueMove(purposeId) {
+    queuedMoves += 1;
+    const job = moveChain.then(() => runMove(purposeId)).catch(() => {}).finally(() => {
+      queuedMoves -= 1;
+    });
+    moveChain = job;
+    inflight.add(job);
+    job.finally(() => inflight.delete(job));
+  }
+
+  async function runMove(purposeId) {
+    const target = state.category_id;
+    if (!addedHere.has(purposeId) || state.purpose_id !== purposeId || !target) {
+      // A chosen «за что» that is not in the category now is not kept (as a chip tap).
+      const chosen = purpose(state.purpose_id);
+      if (chosen && state.kind === 'out' && chosen.category_id !== target) {
+        state.purpose_id = null;
+        if (isCurrent()) renderAll();
+      }
+      return;
+    }
+    const goBackTo = () => {
+      const row = purpose(purposeId);
+      if (row && dbCategory.has(purposeId)) acceptRow('purposes', { ...row, category_id: dbCategory.get(purposeId) });
+    };
+    try {
+      const { row, merged } = await movePurpose(purposeId, target);
+      if (merged) {
+        // The category had that name already: its row is taken, the empty one is gone.
+        acceptRow('purposes', row, { removeId: purposeId });
+        addedHere.delete(purposeId);
+        dbCategory.delete(purposeId);
+        if (state.purpose_id === purposeId) state.purpose_id = row.id;
+      } else {
+        dbCategory.set(purposeId, row.category_id);
+        // A later move is queued: the form keeps showing the category it moves to.
+        const local = purpose(purposeId);
+        acceptRow('purposes', queuedMoves > 1 && local ? { ...row, category_id: local.category_id } : row);
+      }
+    } catch (error) {
+      goBackTo();
+      if (state.purpose_id === purposeId) state.purpose_id = null;
+      const refused = error instanceof LedgerError && ['in-use', 'protected', 'not-found', 'invalid'].includes(error.code);
+      if (refused) addedHere.delete(purposeId);
+      else if (isCurrent()) toast(error?.message ?? String(error)); // «Не получилось перенести «за что»: …»
+    }
+    if (isCurrent()) renderAll();
+  }
+
+  // F7 «+ Категория» of «Расход» and F8 «+ Категория» of «Откуда деньги»: the same
+  // check as dict.js (service categories, chip labels, archive) for the kind.
+  function categoryCheck(kind) {
+    return (name) => {
+      const long = longName(name);
+      if (long) return long;
+      const rows = refs.all.categories.filter((row) => row.kind === kind);
+      const norm = normalizeName(name);
+      const named = (row) => normalizeName(row.name) === norm || normalizeName(row.short || row.name) === norm;
+      if (rows.some((row) => SERVICE_CODES[kind].has(row.code) && named(row))) return { error: SERVICE_CATEGORY };
+      const bossTaken = bossSourceTaken(kind, name);
+      if (bossTaken) return { error: bossTaken };
+      const revive = reviveCheck(rows, name);
+      if (revive) return revive;
+      const twin = chipTwin(rows, name);
+      return twin?.archived ? { error: chipTakenText(twin) } : null;
+    };
+  }
+
+  function categoryItem(row) {
+    return { id: row.id, label: row.name, aliases: row.short ? [row.short] : [] };
+  }
+
+  function chooseCategory() {
     pickName({
-      title: 'Метка', items, list: 'tags', createLabel: 'Новая метка', makeRow: (name) => ({ name: name.slice(0, LIMITS.tag) }),
+      title: 'Категория',
+      items: refs.outCategories.map(categoryItem),
+      creates: [{ label: 'Добавить категорию', testid: 'picker-create', run: (name) => addInline('categories', { name, kind: 'out' }) }],
+      createCheck: categoryCheck('out'),
+      similar: (name) => similarTo(refs.outCategories, name).similar.map(categoryItem),
     }).then((id) => {
       if (!id) return;
-      if (!state.tag_ids.includes(id)) state.tag_ids.push(id);
+      setCategory(id);
+      state.categoryOpen = false;
+      if (state.flash === 'category') state.flash = null;
       state.keypadOpen = false;
       renderAll();
     });
   }
 
-  function choosePerson() {
-    const items = [...refs.people, ...created.people].map((row) => ({ id: row.id, label: row.name }));
+  function chooseSource() {
     pickName({
-      title: 'Кому выдать', items, list: 'people', createLabel: 'Добавить человека', makeRow: (name) => ({ name: name.slice(0, LIMITS.name), kind: 'person' }),
+      title: 'Откуда деньги',
+      items: refs.inSources.map(categoryItem),
+      creates: [{ label: 'Добавить категорию', testid: 'picker-create', run: (name) => addInline('categories', { name, kind: 'in' }) }],
+      createCheck: categoryCheck('in'),
+      similar: (name) => similarTo(refs.inSources, name).similar.map(categoryItem),
+    }).then((id) => {
+      if (!id) return;
+      applySource(id);
+      if (state.flash === 'source') state.flash = null;
+      state.keypadOpen = false;
+      renderAll();
+    });
+  }
+
+  // F10 «+ метка».
+  function chooseTag() {
+    pickName({
+      title: 'Метка',
+      items: refs.tags.map(nameItem),
+      creates: [{ label: 'Добавить метку', testid: 'picker-create', run: (name) => addInline('tags', { name }) }],
+      createCheck: (name) => longName(name, 'tags') ?? reviveCheck(refs.all.tags, name),
+      similar: (name) => similarTo(refs.tags, name).similar.map(nameItem),
+    }).then((id) => {
+      if (!id) return;
+      if (!state.tag_ids.includes(id)) state.tag_ids = [...state.tag_ids, id];
+      state.keypadOpen = false;
+      renderAll();
+    });
+  }
+
+  // F11 «+ Человек» of «Выдать»: a person, never «Шеф» or a money wallet's name.
+  function choosePerson() {
+    pickName({
+      title: 'Кому выдать',
+      items: refs.people.map((row) => ({ id: row.id, label: row.name })),
+      creates: [{
+        label: 'Добавить человека', testid: 'picker-create', run: (name) => addInline('wallets', { name, kind: 'person', currency: state.currency, take: 'person' }),
+      }],
+      createCheck: (name) => {
+        const long = longName(name);
+        if (long) return long;
+        const { same } = findSimilar(refs.all.wallets.filter((row) => row.kind !== 'car'), name);
+        if (same) {
+          if (same.boss || (same.kind !== 'person' && !same.archived)) return { error: WALLET_NAME_TAKEN };
+          if (same.archived && same.kind !== 'person') return { error: archivedElsewhereText(same) };
+          if (same.archived) return { revive: same.name };
+        }
+        return bossHint(name);
+      },
+      similar: (name) => similarTo(refs.people, name).similar.map((row) => ({ id: row.id, label: row.name })),
     }).then((id) => {
       if (!id) return;
       state.to_wallet_id = id;
@@ -753,6 +1107,15 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   async function save() {
     if (saving || !refs || waiting) return;
+    if (inflight.size > 0) {
+      // A «Добавить» or a move of an added «за что» is still writing: its row first.
+      saving = true;
+      renderDock();
+      while (inflight.size > 0) await Promise.allSettled([...inflight]);
+      saving = false;
+      if (!isCurrent()) return;
+      renderAll();
+    }
     const gap = missing() ?? refusal();
     if (gap) {
       showProblem(gap.field);
@@ -779,31 +1142,17 @@ export function renderNewRecord({ view, params, isCurrent }) {
     announce(result);
   }
 
-  function announce({ record, before, created: made }) {
+  // The save toast. «Отменить» deletes the record only: rows added in the form stay
+  // (adding is not undone, SPEC §8.3).
+  function announce({ record, before }) {
     const undo = (run) => () => run().catch((error) => toast(toLedgerError(error).message));
     if (mode === 'edit') {
       if (!before) toast('Без изменений');
       else toast(`Изменено: № ${record.number}`, { actionLabel: 'Отменить', onAction: undo(() => undoUpdate(before, { after: record })) });
       return;
     }
-    toast(toastText(record, refsWith(made)), {
+    toast(toastText(record, refs.all), {
       actionLabel: 'Отменить', onAction: undo(() => deleteRecord(record.id, { reason: 'Отменено' })),
-    });
-  }
-
-  // Refs with the rows saveDraft just created, so the toast names a new «кто».
-  function refsWith(made) {
-    const { all } = refs;
-    const plus = (rows, extra) => [...rows, ...extra.filter(Boolean)];
-    return makeRefs({
-      wallets: plus(all.wallets, [made?.person]),
-      categories: all.categories,
-      purposes: plus(all.purposes, [made?.purpose]),
-      parties: plus(all.parties, [made?.party]),
-      objects: all.objects,
-      tags: plus(all.tags, made?.tags ?? []),
-      loans: all.loans,
-      rates: all.rates,
     });
   }
 
@@ -1096,13 +1445,24 @@ export function renderNewRecord({ view, params, isCurrent }) {
       if (locked) node.setAttribute('aria-disabled', 'true');
       return node;
     };
+    const inChip = (row) => sourceChip('in', {
+      label: row.name, selected: state.source === row.id, testid: `source-${row.code ?? row.id}`, onClick: choose(() => applySource(row.id)),
+    });
+    // «Шеф дал» right after the app's own sources, the user's categories after it: what is
+    // there on day one never moves under the keypad, however many sources are added.
     const sources = [
-      ...shown.map((row) => sourceChip('in', {
-        label: row.name, selected: state.source === row.id, testid: `source-${row.code ?? row.id}`, onClick: choose(() => applySource(row.id)),
-      })),
-      refs.boss && sourceChip('boss', { label: 'Шеф дал', selected: state.source === BOSS_SOURCE, testid: 'source-boss', onClick: choose(() => applySource(BOSS_SOURCE)) }),
+      ...shown.filter((row) => row.code).map(inChip),
+      refs.boss && sourceChip('boss', { label: BOSS_SOURCE_LABEL, selected: state.source === BOSS_SOURCE, testid: 'source-boss', onClick: choose(() => applySource(BOSS_SOURCE)) }),
+      ...shown.filter((row) => !row.code).map(inChip),
     ].filter(Boolean);
-    const groups = [chipGroup({ label: 'Откуда деньги', chips: sources, testid: 'sources', field: 'source', invalid: state.flash === 'source' })];
+    // «+ Категория» sits in the header, so the source chips above the keypad never move
+    // (SPEC §6.2 «Добавить сразу подробно»); locked like the chips in an edit of «Шеф дал».
+    const addLocked = editSide === 'boss';
+    const addSource = groupAction('+ Категория', addLocked ? () => {} : () => chooseSource(), { testid: 'source-add', ariaLabel: 'Добавить категорию' });
+    if (addLocked) addSource.setAttribute('aria-disabled', 'true');
+    const groups = [chipGroup({
+      label: 'Откуда деньги', chips: sources, testid: 'sources', field: 'source', invalid: state.flash === 'source', action: addSource,
+    })];
     const source = category(state.source);
     if (state.source === BOSS_SOURCE) {
       groups.push(el('p', { class: 'nr-line' }, `Из кошелька «${refs.boss?.name ?? 'Шеф'}» в «${wallet(state.wallet_id)?.name ?? '…'}», запишется в «Должны шефу».`));
@@ -1157,7 +1517,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function quickGive() {
     const order = recentKeys(refs.gives, (row) => row.to_wallet_id, PEOPLE_CHIPS);
-    const people = [...refs.people, ...created.people].sort((a, b) => {
+    const people = [...refs.people].sort((a, b) => {
       const ia = order.indexOf(a.id);
       const ib = order.indexOf(b.id);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
@@ -1188,18 +1548,15 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const chips = refs.outCategories.map((row) => chip({
       label: row.short, title: row.name, selected: state.category_id === row.id, testid: 'category',
       onClick: choose(() => {
-        if (state.category_id !== row.id) {
-          state.category_id = row.id;
-          const current = purpose(state.purpose_id);
-          // A «за что» typed in this form is not saved yet: it moves with the category.
-          if (current?.pending) current.category_id = row.id;
-          else if (current?.category_id !== row.id) state.purpose_id = null;
-          state.object_id = objectFor(row.id, state.object_id ?? state.objectManual);
-        }
+        setCategory(row.id);
         state.categoryOpen = false;
       }),
     }));
-    return cardGroup({ label: 'Категория', chips, testid: 'categories', field: 'category', invalid: state.flash === 'category' });
+    // «+ Категория» is the last chip of the group (SPEC §6.2 «Добавить сразу»).
+    const add = moreChip(() => chooseCategory(), { label: '+ Категория', testid: 'category-add', ariaLabel: 'Добавить категорию' });
+    return cardGroup({
+      label: 'Категория', chips: [...chips, add], testid: 'categories', field: 'category', invalid: state.flash === 'category',
+    });
   }
 
   function walletGroup() {
@@ -1214,7 +1571,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
         state.debt = false;
       }),
     }));
-    return cardGroup({ label: 'Кошелёк', chips: [...chips, moreChip(() => chooseWallet('wallet_id', 'Откуда'), { testid: 'wallet-more' })], testid: 'wallets' });
+    return cardGroup({ label: 'Кошелёк', chips: [...chips, moreChip(() => chooseWallet('wallet_id', 'Откуда', { card: true }), { testid: 'wallet-more' })], testid: 'wallets' });
   }
 
   function objectGroup() {
@@ -1245,8 +1602,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
       const row = wallet(state.car_id);
       chips.push(chip({ label: row.name, title: row.car?.title, selected: true, testid: 'car', onClick: choose(() => {}) }));
     }
+    // No car yet: the chip says what it does — adds one (SPEC §6.2 «Добавить сразу»).
+    const more = chips.length > 0
+      ? moreChip(() => chooseCar(), { testid: 'car-more' })
+      : moreChip(() => chooseCar(), { label: '+ Машина', testid: 'car-more', ariaLabel: 'Добавить машину' });
     return cardGroup({
-      label: 'Машина', chips: [...chips, moreChip(() => chooseCar(), { testid: 'car-more' })], testid: 'cars', field: 'object', invalid: state.flash === 'object',
+      label: 'Машина', chips: [...chips, more], testid: 'cars', field: 'object', invalid: state.flash === 'object',
     });
   }
 
@@ -1261,7 +1622,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const ofParty = state.party_id ? recentKeys(refs.expenses.filter((row) => row.party_id === state.party_id), (row) => (inScope(row.purpose_id) ? row.purpose_id : null), PURPOSE_CHIPS) : [];
     const frequent = frequentKeys(refs.expenses, (row) => (inScope(row.purpose_id) ? row.purpose_id : null), PURPOSE_CHIPS, refs.cutoff).map((item) => item.key);
     const list = [...new Set([...ofParty, ...frequent])];
-    for (const row of [...refs.purposes, ...created.purposes]) if (list.length < PURPOSE_CHIPS && inScope(row.id) && !list.includes(row.id)) list.push(row.id);
+    for (const row of refs.purposes) if (list.length < PURPOSE_CHIPS && inScope(row.id) && !list.includes(row.id)) list.push(row.id);
     const idsShown = list.slice(0, PURPOSE_CHIPS);
     if (state.purpose_id && !idsShown.includes(state.purpose_id)) idsShown[Math.max(0, idsShown.length - 1)] = state.purpose_id;
     const chips = idsShown.map((id) => chip({

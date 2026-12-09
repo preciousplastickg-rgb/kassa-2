@@ -1,11 +1,12 @@
 // Directories (SPEC §5, §8): wallets and people, кто, objects, categories, «за что»,
 // tags. Adding, renaming, archive, finish, order, deleting unused rows and merging
-// (stage 3) — every change with its audit_log row in one transaction (invariants 4, 5).
+// (stage 3), adding from the record form (SPEC §6.2 «Добавить сразу», stage 4) — every
+// change with its audit_log row in one transaction (invariants 4, 5).
 // Names are unique by the §8.1 norm within their scope (SPEC §8.3):
-// wallets and people among all non-car wallets, categories within their kind,
-// «за что» within a category, кто, objects and tags in the whole table.
+// wallets and people among all non-car wallets, cars among cars, categories within
+// their kind, «за что» within a category, кто, objects and tags in the whole table.
 import { recordsChanged } from './changes.js';
-import { Dexie, SERVICE_CATEGORY_CODES, db, insertRow, updateRow, writeAudit } from './db.js';
+import { Dexie, PURPOSE_CODES, SERVICE_CATEGORY_CODES, db, insertRow, updateRow, writeAudit } from './db.js';
 import {
   LedgerError, MERGE_TABLES, RECORD_TABLES, addOpenings, checkStarted, reassignRefs, toLedgerError,
 } from './ledger.js';
@@ -72,6 +73,21 @@ function checkChip(rows, label, selfId = null) {
   if (twin) throw new LedgerError(chipTakenText(twin), { code: 'chip-taken', field: 'short', details: { row: twin } });
 }
 
+// «Шеф дал» is a chip of «Приход» too (a move from «Шеф», not a category: form-chips.js
+// BOSS_SOURCE), so no income category is named or labelled like it — two equal chips
+// would record different things (SPEC §8.3). → the refusal text or null.
+export const BOSS_SOURCE_LABEL = 'Шеф дал';
+const BOSS_SOURCE_NORM = normalizeName(BOSS_SOURCE_LABEL);
+
+export function bossSourceTaken(kind, label) {
+  return kind === 'in' && normalizeName(label) === BOSS_SOURCE_NORM ? `Такая подпись чипа уже есть — у «${BOSS_SOURCE_LABEL}»` : null;
+}
+
+function checkBossSource(kind, label, field = 'name') {
+  const text = bossSourceTaken(kind, label);
+  if (text) throw new LedgerError(text, { code: 'chip-taken', field });
+}
+
 function checkTable(table) {
   if (!DICT_TABLES.includes(table)) throw new LedgerError(`Нет справочника «${table}»`, { code: 'invalid' });
 }
@@ -93,9 +109,13 @@ export function checkName(table, text) {
   return { name, norm };
 }
 
-// Rows that share the name scope of a row (or of a new row with these fields).
+// Rows that share the name scope of a row (or of a new row with these fields). Wallets:
+// a car among cars (archived included), anything else among the non-car wallets.
 export async function scopeRows(table, { kind = null, category_id = null } = {}) {
-  if (table === 'wallets') return (await db.wallets.toArray()).filter((row) => row.kind !== 'car');
+  if (table === 'wallets') {
+    if (kind === 'car') return db.wallets.where('kind').equals('car').toArray();
+    return (await db.wallets.toArray()).filter((row) => row.kind !== 'car');
+  }
   if (table === 'categories') return db.categories.where('kind').equals(kind).toArray();
   if (table === 'purposes') return db.purposes.where('category_id').equals(category_id).toArray();
   return db.table(table).toArray();
@@ -187,6 +207,7 @@ export async function addEntry(table, fields = {}) {
 
     const { same } = findSimilar(await scopeRows(table, scope), name, { party: table === 'parties' });
     if (same && !isArchived(table, same)) throw new LedgerError(NAME_TAKEN, { code: 'name-taken', field: 'name', details: { row: same } });
+    if (table === 'categories') checkBossSource(fields.kind, name);
     if (same && table === 'wallets' && archivedElsewhere(same, fields)) {
       throw new LedgerError(archivedElsewhereText(same), { code: 'name-archived', field: 'name', details: { row: same } });
     }
@@ -253,6 +274,8 @@ export async function renameEntry(table, id, text) {
     }
     const changes = { name };
     if (table === 'categories') {
+      // The «Приход» chips show the name (new-record.js quickIn).
+      if (normalizeName(name) !== normalizeName(row.name)) checkBossSource(row.kind, name);
       // The chip label that was the name follows it (SPEC §8.3).
       if (row.short === row.name) {
         if (normalizeName(name) !== normalizeName(row.short)) checkChip(await scopeRows(table, row), name, id);
@@ -296,7 +319,10 @@ export async function updateEntry(table, id, changes = {}) {
         const short = cleanName(value);
         if (short.length > LIMITS.short) throw new LedgerError(`Не длиннее ${LIMITS.short} знаков`, { code: 'name-long', field: 'short' });
         clean.short = short || row.name; // an empty label means the name itself
-        if (normalizeName(clean.short) !== normalizeName(row.short || row.name)) checkChip(await scopeRows(table, row), clean.short, id);
+        if (normalizeName(clean.short) !== normalizeName(row.short || row.name)) {
+          checkBossSource(row.kind, clean.short, 'short');
+          checkChip(await scopeRows(table, row), clean.short, id);
+        }
       } else if (key === 'object_rule' || key === 'party_required') {
         if (isLocked(table, row) && value !== row[key]) throw new LedgerError(PROTECTED_RULES, { code: 'protected', field: key });
         if (key === 'object_rule' && !OBJECT_RULES.includes(value)) throw new LedgerError('Неизвестное правило', { code: 'invalid', field: key });
@@ -612,4 +638,212 @@ export function matchesSearch(row, needle) {
   if (!needle) return true;
   if (normalizeName(`${row.name} ${row.phone ?? ''}`).includes(needle)) return true;
   return (row.aliases ?? []).some((alias) => normalizeName(alias).includes(needle));
+}
+
+// Adding from the record form (SPEC §6.2 «Добавить сразу», inline-add plan 3.1) -------
+
+// Categories the app sets itself, by kind: the form never adds, takes or chooses them.
+// Mirrors SERVICE_OUT / SERVICE_IN of ledger.js checkRecord (not exported there).
+const FORM_SERVICE_CATEGORIES = {
+  out: new Set(['opening', 'adjustment', 'loan_interest']),
+  in: new Set(['opening', 'adjustment', 'car_income', 'loan']),
+};
+
+const SERVICE_CATEGORY = 'Эту категорию приложение ставит само';
+const SERVICE_PURPOSE = 'Это «за что» приложение ставит само';
+const WALLET_TAKEN = 'Такое имя уже есть у кошелька';
+const BAD_CATEGORY = 'Категория не подходит';
+const BOSS_NORM = normalizeName('Шеф');
+
+const isFormService = (category) => FORM_SERVICE_CATEGORIES[category?.kind]?.has(category?.code) === true;
+
+// A category «за что» is added to (or moved into) from the form: an active expense
+// category the user chooses, not a service one.
+function formPurposeCategory(category) {
+  return Boolean(category) && category.kind === 'out' && !category.archived && !isFormService(category);
+}
+
+// A database failure of a form write in words. verb: 'добавить' → «Не получилось
+// добавить: на телефоне не хватает места». A LedgerError passes as it is.
+export function formWriteError(error, verb) {
+  if (error instanceof LedgerError) return error;
+  const names = [error?.name, error?.inner?.name, error?.inner?.inner?.name];
+  let reason;
+  if (names.includes('QuotaExceededError')) reason = 'на телефоне не хватает места';
+  else if (names.includes('AbortError')) reason = 'запись прервалась — попробуйте ещё раз';
+  else reason = error?.message || String(error);
+  return new LedgerError(`Не получилось ${verb}: ${reason}`, { code: 'write-failed', details: { cause: error } });
+}
+
+// One rw transaction of a form write. Only the outermost one puts a database failure
+// into words; inside a caller's transaction (saveDraft) the raw error goes up and the
+// caller says «Не получилось сохранить: …».
+async function formWrite(verb, tables, body) {
+  const outer = Boolean(Dexie.currentTransaction);
+  try {
+    return await db.transaction('rw', tables, body);
+  } catch (error) {
+    throw outer ? error : formWriteError(error, verb);
+  }
+}
+
+function walletTaken(row) {
+  return new LedgerError(WALLET_TAKEN, { code: 'name-taken', field: 'person', details: { row } });
+}
+
+// «Шеф» typed where no wallet has that name: the boss is added in «Люди» only.
+async function bossNameError() {
+  const boss = (await db.wallets.toArray()).find((row) => row.boss) ?? null;
+  const message = boss ? `Кошелёк шефа — «${boss.name}»` : '„Шеф“ добавляется в «Ещё → Справочники → Люди»';
+  return new LedgerError(message, { code: 'boss-name', field: 'name', details: { row: boss } });
+}
+
+// SPEC §6.2 «Добавить сразу». table: 'wallets' | 'parties' | 'objects' | 'categories' |
+// 'purposes' | 'tags'. fields: as addEntry, plus for wallets { kind: 'money' | 'person',
+// currency, take: 'any' | 'person' } (the boss is never set). ONE transaction, nested in
+// the caller's when there is one (saveDraft):
+// - an ACTIVE row of the scope with the name (norm or alias, §8.1) is taken, nothing is
+//   written; wallets, take 'person' («Выдать»): only a plain person, a money wallet or
+//   the boss → 'name-taken';
+// - an ARCHIVED row comes back (audit 'unarchive', objects 'reopen'; a wallet of the other
+//   kind → 'name-archived'); the boss never does ('name-taken' / 'boss-name');
+// - else a new row with addEntry's defaults (audit 'create'): «Шеф» is never added
+//   ('boss-name'); a category named like another one's chip label is that category
+//   (archived → 'chip-taken'); an income category is never named «Шеф дал» ('chip-taken').
+// Service categories and «Разница по бартеру» are never added nor taken
+// ('service-category' / 'service-purpose'); «за что» go only into an active expense
+// category the user chooses ('invalid'). → { row, taken, revived }
+export async function addFromForm(table, fields = {}) {
+  checkTable(table);
+  const { name } = checkName(table, fields.name);
+  return formWrite('добавить', txTables(table, table === 'purposes' ? 'categories' : table), async () => {
+    let scope = {};
+    if (table === 'wallets') {
+      if (fields.kind !== 'money' && fields.kind !== 'person') {
+        throw new LedgerError('Кошелёк — «деньги» или человек', { code: 'invalid', field: 'kind' });
+      }
+    } else if (table === 'categories') {
+      if (fields.kind !== 'in' && fields.kind !== 'out') {
+        throw new LedgerError('Категория — расход или приход', { code: 'invalid', field: 'kind' });
+      }
+      scope = { kind: fields.kind };
+    } else if (table === 'purposes') {
+      const category = fields.category_id ? await db.categories.get(fields.category_id) : null;
+      if (!category) throw new LedgerError('Категория не найдена', { code: 'not-found', field: 'category' });
+      if (!formPurposeCategory(category)) throw new LedgerError(BAD_CATEGORY, { code: 'invalid', field: 'category' });
+      scope = { category_id: category.id };
+    }
+    const forPerson = table === 'wallets' && fields.take === 'person';
+    const rows = await scopeRows(table, scope);
+    const { same } = findSimilar(rows, name, { party: table === 'parties' });
+    // An active category of that name (made before this rule) is taken as it is.
+    if (table === 'categories' && !(same && !isArchived(table, same))) checkBossSource(fields.kind, name);
+    const add = async () => {
+      const { row, revived } = await addEntry(table, { ...fields, name, boss: false });
+      return { row, taken: false, revived };
+    };
+
+    if (same) {
+      if (table === 'categories' && isFormService(same)) {
+        throw new LedgerError(SERVICE_CATEGORY, { code: 'service-category', field: 'name', details: { row: same } });
+      }
+      if (table === 'purposes' && same.code === PURPOSE_CODES.barterDifference) {
+        throw new LedgerError(SERVICE_PURPOSE, { code: 'service-purpose', field: 'name', details: { row: same } });
+      }
+      if (!isArchived(table, same)) {
+        if (forPerson && (same.kind !== 'person' || same.boss)) throw walletTaken(same);
+        return { row: same, taken: true, revived: false };
+      }
+      if (table === 'wallets' && same.boss) {
+        if (forPerson) throw walletTaken(same);
+        throw new LedgerError('„Шеф“ в архиве — верните его оттуда', { code: 'boss-name', field: 'name', details: { row: same } });
+      }
+      return add(); // back from the archive, or 'name-archived'
+    }
+
+    if (table === 'wallets' && normalizeName(name) === BOSS_NORM) throw await bossNameError();
+    if (table === 'categories') {
+      const twin = chipTwin(rows, name);
+      if (twin && isFormService(twin)) {
+        throw new LedgerError(SERVICE_CATEGORY, { code: 'service-category', field: 'name', details: { row: twin } });
+      }
+      if (twin?.archived) throw new LedgerError(chipTakenText(twin), { code: 'chip-taken', field: 'name', details: { row: twin } });
+      if (twin) return { row: twin, taken: true, revived: false };
+    }
+    return add();
+  });
+}
+
+// The card of a car added in the form; the rest of it comes in stage 6 (SPEC §4.1).
+function newCarCard(title, objectId) {
+  return {
+    title, plate_vin: null, buyer_id: null, object_id: objectId, apartment: null, location: null, receipt_rate: null,
+    received_date: null, legacy: false,
+  };
+}
+
+// A car is found by its name and by the title of its card (the form labels a car by title).
+const carNames = (row) => ({ ...row, aliases: [...(row.aliases ?? []), row.car?.title].filter(Boolean) });
+
+// A car wallet from the form (SPEC §6.2 «Добавить сразу»). fields { name, object_id?,
+// currency? = 'KGS' }. The name is unique among the cars, archived included (it may be a
+// money wallet's, a person's or a party's too). A car of that name or title: active →
+// taken, object_id ignored (migrated cars may share a name: the first active one);
+// archived → back at the end of the cars with its own object (none → the given one).
+// A new car needs its object ('need-object'): ledger.js takes the object of the car's
+// records from car.object_id; a finished object is allowed. → { row, taken, revived }
+export async function addCar(fields = {}) {
+  const { name, norm } = checkName('wallets', fields.name);
+  const objectId = fields.object_id ?? null;
+  return formWrite('добавить', txTables('wallets', 'objects'), async () => {
+    const cars = await scopeRows('wallets', { kind: 'car' });
+    const { same: match } = findSimilar(cars.map(carNames), name);
+    const same = match ? cars.find((row) => row.id === match.id) : null;
+    if (same && !same.archived) return { row: same, taken: true, revived: false };
+    if (objectId && !(await db.objects.get(objectId))) {
+      throw new LedgerError('Объект не найден', { code: 'not-found', field: 'object' });
+    }
+    const position = (await maxPosition('wallets', 'car')) + 1;
+    if (same) {
+      const changes = { archived: false, position };
+      if (!same.car?.object_id && objectId) changes.car = { ...newCarCard(same.name, null), ...(same.car ?? {}), object_id: objectId };
+      return { row: await updateRow('wallets', same.id, changes, 'unarchive'), taken: false, revived: true };
+    }
+    if (!objectId) throw new LedgerError('Выберите объект машины', { code: 'need-object', field: 'object' });
+    const row = await insertRow('wallets', {
+      name, norm, kind: 'car', boss: false, currency: checkCurrency(fields.currency ?? 'KGS'), position, archived: false, note: '',
+      car: newCarCard(name, objectId),
+    });
+    return { row, taken: false, revived: false };
+  });
+}
+
+// An unused «за что» added in the form follows the record's new category (SPEC §6.2
+// «Добавить сразу подробно»). The target category has a row of that name (norm or alias,
+// archived included) → that row is the one (an archived one comes back) and the moved
+// row, unused, is deleted (§8.3, audit 'delete'); else the row moves (audit
+// 'move-category'). The same category → nothing is written. Refusals: 'not-found'; a row
+// with a code, or a twin the form never offers («Разница по бартеру») → 'protected'; used
+// by a record (deleted ones too) or a template → 'in-use'; a target that is not an active
+// expense category the user chooses → 'invalid'. → { row, merged }
+export async function movePurpose(id, categoryId) {
+  return formWrite('перенести «за что»', txTables('purposes', 'categories', ...WHERE_USED_TABLES), async () => {
+    const row = id ? await db.purposes.get(id) : null;
+    if (!row) throw notFound();
+    if (row.category_id === categoryId) return { row, merged: false };
+    if (row.code) throw new LedgerError(PROTECTED_ARCHIVE, { code: 'protected' });
+    const usage = await whereUsed('purposes', id);
+    if (usage.total > 0) throw new LedgerError(usage.text, { code: 'in-use', details: usage });
+    const target = categoryId ? await db.categories.get(categoryId) : null;
+    if (!formPurposeCategory(target)) throw new LedgerError(BAD_CATEGORY, { code: 'invalid', field: 'category' });
+    const { same: twin } = findSimilar(await scopeRows('purposes', { category_id: target.id }), row.name);
+    if (twin?.code === PURPOSE_CODES.barterDifference) throw new LedgerError(SERVICE_PURPOSE, { code: 'protected', details: { row: twin } });
+    if (twin) {
+      const into = twin.archived ? await revive('purposes', twin) : twin;
+      await db.purposes.delete(row.id);
+      await writeAudit('purposes', row.id, 'delete', row, null);
+      return { row: into, merged: true };
+    }
+    return { row: await updateRow('purposes', id, { category_id: target.id }, 'move-category'), merged: false };
+  });
 }

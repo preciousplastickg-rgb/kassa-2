@@ -86,7 +86,9 @@ export function attachSwipeRow(row, { left = null, right = null } = {}) {
   let offset = 0;
   let frame = 0;
   let gesture = null;
-  let lastSwipe = 0;
+  // No swipe yet: performance.now() starts at 0 with the page, so 0 here would swallow
+  // a tap made in the first SWALLOW_MS after a load.
+  let lastSwipe = -Infinity;
   let busy = false;
 
   function paint(x) {
