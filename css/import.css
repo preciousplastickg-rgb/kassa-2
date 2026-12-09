@@ -1,0 +1,70 @@
+/* «Перенос из Кассы стройки» (SPEC §11, stage-4 plan §3.1) and its Ещё row. Tokens of
+   css/app.css only, light and dark; every control at least 44 px high; long names wrap. */
+
+.im-body { display: flex; flex-direction: column; gap: 12px; }
+.im-body > .stub-note { padding: 0 4px; }
+.im-hint { font-size: 14px; }
+.im-base:empty { display: none; }
+.im-base .button { width: 100%; }
+.im-base .stub-note, .im-done > .stub-note { padding: 0 4px; }
+
+/* «Выбрать файл бэкапа»: the label is the button, the file input covers it. */
+.im-pick { position: relative; overflow: hidden; }
+.im-pick[aria-disabled="true"] { opacity: .6; pointer-events: none; }
+
+.im-progress { color: var(--ink-2); font-size: 15px; font-variant-numeric: tabular-nums; padding: 0 4px; }
+/* The automatic run: the progress line is the content of the screen. */
+.im-progress-main { color: var(--ink); font-size: 17px; font-weight: 600; }
+/* «Сверить» is off: the reason right above it, a tap scrolls to the red line. */
+.im-reason { min-height: var(--tap); text-align: left; font-size: 15px; padding: 0 4px; overflow-wrap: anywhere; }
+.im-reason[hidden] { display: none; }
+.im-error { padding: 0 4px; font-size: 15px; overflow-wrap: anywhere; }
+
+.im-sections, .im-summary, .im-done { display: flex; flex-direction: column; gap: 12px; }
+.im-actions { display: flex; flex-direction: column; gap: 8px; }
+.im-actions > .stub-note { padding: 0 4px; font-size: 14px; }
+/* Scrolled into view above «+» and the menu. */
+.im-actions > .button { width: 100%; scroll-margin-bottom: 96px; }
+
+.im-title { font-size: 20px; font-weight: 700; padding: 0 4px; overflow-wrap: anywhere; }
+.im-bad { color: var(--danger); }
+.im-note { color: var(--ink-2); }
+
+/* Mapping: a row per account or person; the whole row is the control. */
+.im-map li + li > .row-button { border-top: 0; }
+.im-row { min-height: 52px; }
+.im-row .row-main { flex: 1; min-width: 0; }
+.im-row:disabled { opacity: .6; color: inherit; }
+.im-row:not(:disabled):active { opacity: .6; }
+.im-problem { padding: 0 0 10px; overflow-wrap: anywhere; }
+.im-switch-row { gap: 12px; }
+.im-switch-row[aria-pressed="true"] > .switch { background: var(--accent); }
+.im-switch-row[aria-pressed="true"] > .switch::after { transform: translateX(20px); }
+
+/* Summary lines: they wrap, numbers line up. */
+.im-line .row-title, .im-line .row-sub { overflow-wrap: anywhere; }
+.im-line { font-variant-numeric: tabular-nums; }
+.im-ok .row-title { color: var(--accent); font-weight: 600; }
+.im-warn .row-title { color: var(--warn-ink); font-weight: 600; }
+.im-diff { font-variant-numeric: tabular-nums; }
+.im-clarify {
+  min-height: var(--tap);
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 600;
+}
+.im-clarify:active { opacity: .6; }
+.im-line > .im-clarify { border-top: 0; }
+
+/* Ещё: «Перенести из Кассы стройки» with «Перенесено ДД.ММ.ГГГГ» under it. */
+.menu-row .menu-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.menu-main .row-sub[hidden] { display: none; }
+
+/* The automatic run hides its ✕ while it works; the head keeps its layout. */
+.form-head .icon-button[hidden] { display: inline-flex; visibility: hidden; pointer-events: none; }

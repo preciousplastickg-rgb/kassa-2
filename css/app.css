@@ -9,6 +9,7 @@
   --accent: #0b7a5c;
   --accent-ink: #ffffff;
   --accent-soft: rgb(11 122 92 / .12);
+  --accent-text: #0a705a; /* accent text on --surface-2 buttons, ≥ 4.5:1 */
   --danger: #d70015;
   --danger-soft: rgb(215 0 21 / .1);
   --warn-soft: #fff4d6;
@@ -17,7 +18,7 @@
   --toast-ink: #ffffff;
   --on-color: #ffffff;
   --grabber: #cfccc4;
-  --transfer: #0a84ff;
+  --transfer: #0066d6;
   --transfer-soft: rgb(10 132 255 / .13);
   --tone-blue: #0a84ff;
   --tone-green: #30b158;
@@ -48,6 +49,7 @@
     --accent: #32c48f;
     --accent-ink: #002116;
     --accent-soft: rgb(50 196 143 / .16);
+    --accent-text: #32c48f;
     --danger: #ff453a;
     --danger-soft: rgb(255 69 58 / .16);
     --warn-soft: #3a2d0c;
@@ -130,6 +132,9 @@ ul { list-style: none; padding: 0; }
 
 #nav svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 #nav a.active { color: var(--accent); font-weight: 600; }
+/* «Проверить» has unchecked rows (SPEC §7.2): a dot on «Журнал» (js/check-dot.js). */
+#nav a[data-dot="true"] { position: relative; }
+#nav a[data-dot="true"]::after { content: ""; position: absolute; top: 7px; left: calc(50% + 8px); width: 9px; height: 9px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 0 2px var(--surface); }
 
 /* Buttons */
 .button {
@@ -1144,6 +1149,7 @@ button.rec-row:active { background: var(--accent-soft); box-shadow: -16px 0 0 va
   --accent: #0b7a5c;
   --accent-ink: #ffffff;
   --accent-soft: rgb(11 122 92 / .12);
+  --accent-text: #0a705a; /* accent text on --surface-2 buttons, ≥ 4.5:1 */
   --danger: #d70015;
   --danger-soft: rgb(215 0 21 / .1);
   --warn-soft: #fff4d6;
@@ -1152,7 +1158,7 @@ button.rec-row:active { background: var(--accent-soft); box-shadow: -16px 0 0 va
   --toast-ink: #ffffff;
   --on-color: #ffffff;
   --grabber: #cfccc4;
-  --transfer: #0a84ff;
+  --transfer: #0066d6;
   --transfer-soft: rgb(10 132 255 / .13);
   --tone-blue: #0a84ff;
   --tone-green: #30b158;
@@ -1180,6 +1186,7 @@ button.rec-row:active { background: var(--accent-soft); box-shadow: -16px 0 0 va
   --accent: #32c48f;
   --accent-ink: #002116;
   --accent-soft: rgb(50 196 143 / .16);
+  --accent-text: #32c48f;
   --danger: #ff453a;
   --danger-soft: rgb(255 69 58 / .16);
   --warn-soft: #3a2d0c;

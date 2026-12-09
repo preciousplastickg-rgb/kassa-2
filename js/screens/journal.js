@@ -33,6 +33,7 @@ import { openSheet } from '../ui/sheet.js';
 import { attachSwipeRow, closeSwipeRows } from '../ui/swipe-row.js';
 import { toast } from '../ui/toast.js';
 import { failureText } from './backup.js';
+import { checkLine } from './check.js';
 import { showError } from './dir-list.js';
 
 const PAGE = 200;
@@ -711,7 +712,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     draw();
   }
 
-  view.replaceChildren(head, ...(nested ? [] : [searchBar]), chips, found, list, sentinel, totals);
+  view.replaceChildren(head, ...(nested ? [] : [searchBar, checkLine(isCurrent)]), chips, found, list, sentinel, totals);
   if (searching) searchButton.hidden = true;
   drawChips();
   start().catch(showError);

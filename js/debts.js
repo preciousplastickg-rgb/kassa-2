@@ -8,7 +8,7 @@
 // functions below take `openingIds` (category ids, see openingCategoryIds) or read
 // `records.openingIds`, which js/store.js puts on the arrays it hands out. Without
 // either, an opening counts like any income or expense.
-import { CURRENCIES, latestRate, splitKgsParts, toKgs } from './money.js';
+import { CURRENCIES, addDays, latestRate, splitKgsParts, toKgs } from './money.js';
 
 const isLive = (record) => !record.deleted_at;
 const keyOf = (walletId, currency) => `${walletId}|${currency}`;
@@ -352,4 +352,218 @@ export function owedByObject(allocation, refs, today) {
     }
   }
   return result;
+}
+
+// ---- Stage 4: supplier debts, loans, cars and «Проверить» (SPEC §4.4, §7.2) ---------
+
+// Principal settled by a repay in the loan's currency (SPEC §4.2): `settle`; an old row
+// without it in one currency: its amount less the interest.
+function principalOf(record) {
+  if (Number.isSafeInteger(record.settle)) return record.settle;
+  const currency = record.settle_currency ?? record.currency;
+  return currency === record.currency ? (record.amount ?? 0) - (record.interest ?? 0) : 0;
+}
+
+// SPEC §4.4 долг_поставщику(p, c) = Σ credit.amount − Σ pay.settle + Σ refund.settle by
+// `${party_id}|${currency}` (credit: its own currency; pay / refund: settle_currency).
+// The caller passes live records; deleted ones are skipped here as well. A minus is an
+// advance (§7.4). → Map key → integer (a pair with records but 0 stays in the map)
+export function supplierDebts(records) {
+  const result = new Map();
+  for (const record of records) {
+    if (!isLive(record) || DEBT_ORDER[record.debt] === undefined) continue;
+    const key = `${record.party_id ?? ''}|${pairCurrency(record)}`;
+    const delta = record.debt === 'credit' ? (record.amount ?? 0) : record.debt === 'pay' ? -settleOf(record) : settleOf(record);
+    result.set(key, (result.get(key) ?? 0) + delta);
+  }
+  return result;
+}
+
+// SPEC §4.4 основной_долг(loan) = Σ borrow.amount − Σ repay.settle by loan_id. A minus is
+// an overpayment («переплата», §7.5). Live records (deleted ones skipped here too).
+// → Map loan_id → integer
+export function loanPrincipal(records) {
+  const result = new Map();
+  for (const record of records) {
+    if (!isLive(record) || !record.loan_id || (record.debt !== 'borrow' && record.debt !== 'repay')) continue;
+    const delta = record.debt === 'borrow' ? (record.amount ?? 0) : -principalOf(record);
+    result.set(record.loan_id, (result.get(record.loan_id) ?? 0) + delta);
+  }
+  return result;
+}
+
+// SPEC §4.4 остаток_машины = balance(машина): the effects of the live records on the car
+// wallet itself (wallet_id / to_wallet_id), as balances() counts them, without the
+// opening rule (cars have no openings). Never by car_id: a «Возмещение разницы» from a
+// money wallet carries car_id and is not part of the car's balance (1.7 debtOf).
+// currency null: every effect on the wallet (a car wallet has one currency). → integer
+export function carBalance(records, walletId, currency = null) {
+  let sum = 0;
+  for (const record of records) {
+    if (!isLive(record) || (record.wallet_id !== walletId && record.to_wallet_id !== walletId)) continue;
+    eachEffect(record, (w, c, delta) => {
+      if (w === walletId && (currency === null || c === currency)) sum += delta;
+    });
+  }
+  return sum;
+}
+
+const MINUS_KINDS = ['wallet', 'supplier', 'loan', 'car', 'opening'];
+const minusRank = (kind) => MINUS_KINDS.indexOf(kind);
+
+// Key of a «Проверить» row (SPEC §7.2): what, currency and first day; an opening row is
+// its record. Stable across reloads (new ids after a re-import are new keys).
+export function minusKey(row) {
+  switch (row.kind) {
+    case 'wallet': return `wallet:${row.wallet_id}:${row.currency}:${row.from}`;
+    case 'supplier': return `supplier:${row.party_id ?? ''}:${row.currency}:${row.from}`;
+    case 'loan': return `loan:${row.loan_id}:${row.from}`;
+    case 'car': return `car:${row.wallet_id}:${row.from}`;
+    case 'opening': return `opening:${row.record_id}`;
+    default: throw new Error(`Unknown minus kind: ${row.kind}`);
+  }
+}
+
+// What «Верно» remembers (SPEC §7.2): minimum, record and last day; an opening: the sum
+// by the records before it and the opening itself. A change brings the row back.
+function minusSignature(row) {
+  return row.kind === 'opening' ? `${row.before}|${row.amount}` : `${row.min}|${row.record_id}|${row.to ?? ''}`;
+}
+
+// One pair's values day by day. entries: { date, rank, delta, id, opening } in (date,
+// number) order; within a day rank 0 goes first (openings, credits, borrows), then the
+// rest by number. An opening day of a wallet restarts from the sum of its openings
+// (A2: the balance at the START of its day, as balanceAt). onDay(day, end, drop,
+// opening) gets the end-of-day value, the record after which the value last went from
+// ≥ 0 to < 0 that day (or null), and { before, amount, record_id } on an opening day.
+function walkPair(entries, onDay) {
+  let value = 0;
+  let index = 0;
+  while (index < entries.length) {
+    const day = entries[index].date;
+    let end = index;
+    while (end < entries.length && entries[end].date === day) end += 1;
+    let drop = null;
+    let opening = null;
+    for (let rank = 0; rank < 2; rank += 1) {
+      for (let at = index; at < end; at += 1) {
+        const entry = entries[at];
+        if (entry.rank !== rank) continue;
+        const before = value;
+        if (entry.opening) {
+          if (!opening) {
+            opening = { before: value, amount: 0, record_id: entry.id };
+            value = 0;
+          }
+          opening.amount += entry.delta;
+        }
+        value += entry.delta;
+        if (before >= 0 && value < 0) drop = entry.id;
+      }
+    }
+    onDay(day, value, drop, opening);
+    index = end;
+  }
+}
+
+// Episodes below zero of one pair: consecutive days whose end-of-day value is < 0.
+// → [{ from, to, min, record_id }]; to = the last day still < 0, null when it is < 0 now.
+function episodesOf(entries, { openings = null } = {}) {
+  const found = [];
+  let episode = null;
+  walkPair(entries, (day, value, drop, opening) => {
+    if (openings && opening && opening.before !== 0) openings.push({ date: day, ...opening });
+    if (value < 0) {
+      if (!episode) episode = { from: day, to: null, min: value, record_id: drop };
+      else if (value < episode.min) episode.min = value;
+    } else if (episode) {
+      episode.to = addDays(day, -1);
+      found.push(episode);
+      episode = null;
+    }
+  });
+  if (episode) found.push(episode);
+  return found;
+}
+
+function pushEntry(map, key, make, entry) {
+  let pair = map.get(key);
+  if (!pair) map.set(key, (pair = { ...make(), entries: [] }));
+  pair.entries.push(entry);
+}
+
+// SPEC §4.4 минусы() and §7.2 «Проверить»: one row per episode of days below zero —
+// money wallet × currency (people and «Шеф» are not minuses, invariant 10), supplier ×
+// currency (paid more than owed: an advance), loan (repaid more than received), car
+// wallet — plus one row per «Начальный остаток» day of a wallet × currency (any kind)
+// whose records before it sum to something else than 0 (A2: contribution ≠ ±amount).
+// Live records only; opening ids from refs.categories (else records.openingIds). One
+// sort by (date, number), then one pass per pair. settings.checked[key] === signature
+// marks a row checked. Sorted: from desc, then kind, then key.
+// → MinusRow[] { key, signature, checked, kind, wallet_id?, party_id?, loan_id?, currency,
+//   from, to, min, record_id, (opening:) date, before, amount, contribution }
+export function minuses(records, refs, { settings = null } = {}) {
+  const openings = openingSet(records, refs?.categories ? openingCategoryIds(refs) : null);
+  const live = records.filter(isLive);
+  live.sort((a, b) => byDate(a.date, b.date) || (a.number ?? 0) - (b.number ?? 0));
+
+  const wallets = new Map();
+  const suppliers = new Map();
+  const loans = new Map();
+  for (const record of live) {
+    const opening = isOpening(openings, record);
+    eachEffect(record, (wallet_id, currency, delta) => {
+      pushEntry(wallets, keyOf(wallet_id, currency), () => ({ wallet_id, currency }), {
+        date: record.date, rank: opening ? 0 : 1, delta, id: record.id, opening,
+      });
+    });
+    if (DEBT_ORDER[record.debt] !== undefined) {
+      const party_id = record.party_id ?? null;
+      const currency = pairCurrency(record);
+      const delta = record.debt === 'credit' ? (record.amount ?? 0) : record.debt === 'pay' ? -settleOf(record) : settleOf(record);
+      pushEntry(suppliers, `${party_id ?? ''}|${currency}`, () => ({ party_id, currency }), {
+        date: record.date, rank: record.debt === 'credit' ? 0 : 1, delta, id: record.id, opening: false,
+      });
+    } else if ((record.debt === 'borrow' || record.debt === 'repay') && record.loan_id) {
+      const delta = record.debt === 'borrow' ? (record.amount ?? 0) : -principalOf(record);
+      const currency = record.debt === 'borrow' ? record.currency : record.settle_currency ?? record.currency;
+      pushEntry(loans, record.loan_id, () => ({ loan_id: record.loan_id, currency }), {
+        date: record.date, rank: record.debt === 'borrow' ? 0 : 1, delta, id: record.id, opening: false,
+      });
+    }
+  }
+
+  const rows = [];
+  const add = (row) => {
+    row.key = minusKey(row);
+    row.signature = minusSignature(row);
+    row.checked = settings?.checked?.[row.key] === row.signature;
+    rows.push(row);
+  };
+  for (const pair of wallets.values()) {
+    const wallet = refs?.walletById?.get(pair.wallet_id);
+    if (!wallet) continue;
+    const kind = wallet.kind === 'money' ? 'wallet' : wallet.kind === 'car' ? 'car' : null;
+    const found = [];
+    const episodes = episodesOf(pair.entries, { openings: found });
+    if (kind) for (const episode of episodes) add({ kind, wallet_id: pair.wallet_id, currency: pair.currency, ...episode });
+    for (const item of found) {
+      add({
+        kind: 'opening', wallet_id: pair.wallet_id, currency: pair.currency, from: item.date, to: null, min: 0, record_id: item.record_id,
+        date: item.date, before: item.before, amount: item.amount, contribution: item.amount - item.before,
+      });
+    }
+  }
+  for (const pair of suppliers.values()) {
+    for (const episode of episodesOf(pair.entries)) add({ kind: 'supplier', party_id: pair.party_id, currency: pair.currency, ...episode });
+  }
+  for (const pair of loans.values()) {
+    const loan = refs?.loanById?.get(pair.loan_id) ?? null;
+    const currency = loan?.currency ?? pair.currency;
+    for (const episode of episodesOf(pair.entries)) {
+      add({ kind: 'loan', loan_id: pair.loan_id, party_id: loan?.party_id ?? null, currency, ...episode });
+    }
+  }
+  rows.sort((a, b) => byDate(b.from, a.from) || minusRank(a.kind) - minusRank(b.kind) || byDate(a.key, b.key));
+  return rows;
 }

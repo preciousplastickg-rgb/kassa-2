@@ -1,6 +1,7 @@
 // Ещё (SPEC §6.5, stage 2 plan 2.3): directories, rates, backup, settings that apply at
 // once, «Удалить все данные» (on demo data «Начать со своими данными») and the version.
 // Items of later stages («Проверить», «Займы», «Машины», …) appear with their stage.
+import { uncheckedMinuses } from '../check-dot.js';
 import { getSettings } from '../db.js';
 import { updateSettings } from '../ledger.js';
 import { getRecords } from '../store.js';
@@ -13,6 +14,7 @@ import { toast } from '../ui/toast.js';
 import { APP_VERSION } from '../version.js';
 import { attempt, showError } from './dir-list.js';
 import { openErase, openLeaveDemo } from './erase.js';
+import { importedText } from './import.js';
 
 const THEMES = [
   { value: 'auto', label: 'Авто', testid: 'theme-auto' },
@@ -40,10 +42,12 @@ function menu(title, rows) {
     el('ul', { class: 'rows' }, rows));
 }
 
-function link(label, href, testid, icon) {
+// sub: a line under the label («Перенесено 09.12.2026»), shown when it has text.
+function link(label, href, testid, icon, sub = null) {
+  const title = el('span', { class: 'row-title' }, label);
   return el('li', {}, el('a', {
     class: 'row row-compact row-button menu-row chevron', href, 'data-testid': testid,
-  }, lead(icon), el('span', { class: 'row-title' }, label)));
+  }, lead(icon), sub ? el('span', { class: 'row-main menu-main' }, title, sub) : title));
 }
 
 function action(label, testid, icon, onClick, { value = null, danger = false } = {}) {
@@ -61,6 +65,7 @@ export function renderMore({ view, isCurrent }) {
   const theme = el('span', { class: 'row-value', 'data-testid': 'row-value' });
   const side = el('span', { class: 'row-value', 'data-testid': 'row-value' });
   const danger = el('div', { class: 'more-danger', hidden: true });
+  const imported = el('span', { class: 'row-sub', 'data-testid': 'more-import-date', hidden: true });
 
   // Values and the danger row appear once the settings are read (a few ms): no
   // «не указана» flashing before the company name.
@@ -70,6 +75,8 @@ export function renderMore({ view, isCurrent }) {
     company.classList.toggle('empty', !settings.company);
     theme.textContent = labelOf(THEMES, settings.theme ?? 'auto');
     side.textContent = labelOf(SIDES, settings.plus_side ?? 'right');
+    imported.textContent = importedText(settings);
+    imported.hidden = !imported.textContent;
     danger.replaceChildren(settings.is_demo
       ? menu(null, [action('Начать со своими данными', 'more-leave-demo', ['play', 'red'], () => attempt(openLeaveDemo), { danger: true })])
       : menu(null, [action('Удалить все данные', 'more-erase', ['trash', 'red'], () => attempt(openErase), { danger: true })]));
@@ -106,7 +113,10 @@ export function renderMore({ view, isCurrent }) {
   });
 
   // «Удалённые» (stage 3) goes right after it once the store says something is deleted.
-  const backupCard = menu(null, [link('Бэкап и восстановление', '#/backup', 'more-backup', ['backup', 'blue'])]);
+  const backupCard = menu(null, [
+    link('Бэкап и восстановление', '#/backup', 'more-backup', ['backup', 'blue']),
+    link('Перенести из Кассы стройки', '#/import', 'more-import', ['restore', 'teal'], imported),
+  ]);
 
   view.replaceChildren(
     el('header', { class: 'page-head' }, el('h1', {}, 'Ещё')),
@@ -141,5 +151,13 @@ export function renderMore({ view, isCurrent }) {
   getRecords().then((records) => {
     if (!isCurrent() || !records.some((record) => record.deleted_at)) return;
     backupCard.after(menu(null, [link('Удалённые', '#/deleted', 'more-deleted', ['trash', 'gray'])]));
+  }).catch(showError);
+
+  // «Проверить» (SPEC §7.2) is the first card, only while something is unchecked.
+  uncheckedMinuses().then((rows) => {
+    if (!isCurrent() || !rows.length) return;
+    const row = link('Проверить', '#/check', 'more-check', ['check', 'red']);
+    row.firstChild.append(el('span', { class: 'pill pill-danger', 'data-testid': 'check-count' }, String(rows.length)));
+    view.querySelector('.page-head').after(menu(null, [row]));
   }).catch(showError);
 }

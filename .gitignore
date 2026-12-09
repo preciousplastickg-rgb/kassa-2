@@ -3,6 +3,7 @@
 node_modules
 docs/
 tests/
+tools/
 screenshots/
 CLAUDE.md
 package.json

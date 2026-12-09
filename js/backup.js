@@ -35,7 +35,7 @@ export async function buildBackup() {
 }
 
 // Every table in one read transaction, so the file is one consistent moment.
-async function readAllTables() {
+export async function readAllTables() {
   const tables = {};
   await db.transaction('r', db.tables, async () => {
     for (const table of db.tables) tables[table.name] = await table.toArray();
@@ -46,6 +46,7 @@ async function readAllTables() {
 export function backupFileName(kind = 'backup', date = todayIso()) {
   if (kind === 'restore') return `kassa2-before-restore-${date}.json`;
   if (kind === 'erase') return `kassa2-before-erase-${date}.json`;
+  if (kind === 'import') return `kassa2-before-import-${date}.json`;
   return `kassa2-backup-${date}.json`;
 }
 
@@ -115,9 +116,11 @@ export async function markBackedUp(at = nowIso()) {
 // ---- Reading a backup file ----
 
 export class BackupError extends Error {
-  constructor(message) {
+  // code 'v17': a file of «Касса стройки» 1.7.x — the restore screen hands it to the import.
+  constructor(message, code = null) {
     super(message);
     this.name = 'BackupError';
+    this.code = code;
   }
 }
 
@@ -214,7 +217,7 @@ export function parseBackup(text) {
     throw new BackupError(NOT_A_BACKUP);
   }
   if (!isObject(data)) throw new BackupError(NOT_A_BACKUP);
-  if (data.app === 'stroy-cash') throw new BackupError('Это бэкап Кассы стройки — перенос появится на этапе 4');
+  if (data.app === 'stroy-cash') throw new BackupError('Это бэкап Кассы стройки — открываем перенос', 'v17');
   if (data.app !== BACKUP_APP) throw new BackupError('Это не бэкап Кассы 2');
   const version = data.schema_version;
   if (!Number.isInteger(version) || version < 1) throw new BackupError('В файле нет версии схемы — файл повреждён');
@@ -281,7 +284,7 @@ export function needsCopy(settings) {
   return settings?.started === true && !settings.is_demo;
 }
 
-async function hasAnyRows() {
+export async function hasAnyRows() {
   for (const table of db.tables) {
     if ((await table.count()) > 0) return true;
   }
@@ -346,7 +349,8 @@ export async function eraseAllData({ saveCopy = null, keepSnapshots = false } = 
 
 // Every 'kassa2:' key (theme, snooze, first-launch draft, open sections), except the
 // motion switch used by tests and the reduced-motion preference.
-const KEEP_KEYS = new Set(['kassa2:force-motion']);
+// The import marker stays too (stage-4 D13): erasing 2.0.0 does not import the old base again by itself.
+const KEEP_KEYS = new Set(['kassa2:force-motion', 'kassa2:legacy-auto-done']);
 function clearOwnKeys() {
   try {
     const keys = [];

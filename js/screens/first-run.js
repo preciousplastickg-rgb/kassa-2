@@ -1,8 +1,9 @@
-// First launch (SPEC §6.5, stage-2 plan 2.9): «Касса 2» with Начать · Восстановить из
-// бэкапа · Посмотреть демо, then three skippable steps — wallets and their openings,
-// people, objects. Nothing is written until «Начать работу»: startApp writes it all in
+// First launch (SPEC §6.5, stage-2 plan 2.9): «Касса 2» with Начать · Перенести из Кассы
+// стройки · Восстановить из бэкапа · Посмотреть демо, then three skippable steps — wallets
+// and their openings, people, objects. Nothing is written until «Начать работу»: startApp writes it all in
 // one transaction. The draft lives here and in localStorage, so a reload keeps it.
 import { announceDataReplaced } from '../app-events.js';
+import { autoUnfinished } from '../legacy-auto.js';
 import { LedgerError } from '../ledger.js';
 import { todayIso } from '../money.js';
 import { navigate } from '../nav.js';
@@ -99,11 +100,16 @@ export function renderWelcome({ view }) {
     announceDataReplaced('/');
   }
 
+  // After an automatic import that did not finish, the import is the main way on (SPEC §11).
+  const pending = autoUnfinished();
   view.replaceChildren(el('div', { class: 'welcome fr-welcome' },
     el('h1', {}, 'Касса 2'),
     el('p', {}, 'Учёт денег стройки. Все данные хранятся только на этом телефоне.'),
+    pending && el('p', { 'data-testid': 'welcome-import-pending' },
+      'Перенос из Кассы стройки не завершён. Её данные на месте.'),
     el('div', { class: 'fr-welcome-actions' },
-      button('Начать', 'start-setup', () => navigate('/start?step=1'), true),
+      button('Начать', 'start-setup', () => navigate('/start?step=1'), !pending),
+      button('Перенести из Кассы стройки', 'start-import', () => navigate('/import'), pending),
       button('Восстановить из бэкапа', 'start-restore', () => navigate('/restore')),
       button('Посмотреть демо', 'start-demo', demo))));
 }

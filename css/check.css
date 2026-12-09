@@ -1,0 +1,34 @@
+/* «Проверить» (SPEC §7.2, stage-4 plan 3.2): the screen and the line above the journal.
+   Tokens of css/app.css only, light and dark; every control at least 44 px high. */
+
+.ck-body { display: flex; flex-direction: column; gap: 12px; }
+.ck-hint { color: var(--ink-2); font-size: 14px; line-height: 1.35; padding: 0 4px; }
+.ck-empty { padding: 0 4px; }
+
+/* A row: the words open the record, «Верно» on the right. Long names wrap. */
+.ck-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+.ck-row + .ck-row { border-top: .5px solid var(--line); }
+.ck-open {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 0;
+  text-align: left;
+}
+.ck-open:active { opacity: .6; }
+.ck-title { font-size: 16px; overflow-wrap: anywhere; }
+.ck-note { color: var(--ink-2); font-size: 13px; line-height: 1.3; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ck-ok { flex: none; color: var(--accent-text); }
+.ck-ok:disabled { opacity: .5; }
+
+/* «Проверить: N» above the journal list, the arrow at the right edge. .banner sets
+   display: hidden must still hide it. */
+.ck-line { min-height: var(--tap); padding: 0 10px 0 14px; font-weight: 600; }
+.ck-line-text { flex: 1; min-width: 0; }
+.ck-line[hidden] { display: none; }
+.ck-line:active { opacity: .6; }
+.ck-line-chevron { flex: none; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }

@@ -7,10 +7,12 @@ import {
 } from '../backup.js';
 import { getSettings } from '../db.js';
 import { formatDate } from '../money.js';
+import { navigate } from '../nav.js';
 import { el } from '../ui/dom.js';
 import { formHead } from '../ui/form.js';
 import { toast } from '../ui/toast.js';
 import { BUSY_NOTE, PREPARING, failed } from './backup.js';
+import { setPendingV17 } from './import.js';
 
 function summaryRow(title, value, sub = null) {
   return el('li', { class: 'row row-compact' },
@@ -125,12 +127,17 @@ export function renderRestore({ view, isCurrent }) {
     error.hidden = true;
     result.replaceChildren();
     let data;
+    let text = null;
     try {
-      const text = await file.text();
+      text = await file.text();
       data = parseBackup(text);
     } catch (failure) {
       if (thisPick !== picks || !isCurrent()) return;
-      if (failure instanceof BackupError) showError(failure.message);
+      if (failure instanceof BackupError && failure.code === 'v17') {
+        // A «Касса стройки» 1.7.x file goes to the transfer (SPEC §10, §11).
+        setPendingV17(text);
+        navigate('/import?source=file', { replace: true });
+      } else if (failure instanceof BackupError) showError(failure.message);
       else showError('Файл повреждён или это не бэкап');
       return;
     } finally {

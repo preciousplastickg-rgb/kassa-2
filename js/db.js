@@ -265,11 +265,14 @@ export function defaultDirectories({ at = nowIso() } = {}) {
 // Full replacement in one rw transaction: every table is cleared, then the given
 // rows are added. The only bulk write besides clearAllData — demo seed, restore and
 // import (invariant 4); any failure leaves the previous data untouched.
-export async function replaceAllData(tables) {
+// guard (optional) runs first inside the same transaction: it throws to stop the replace
+// when the data changed since the caller checked them (another tab).
+export async function replaceAllData(tables, { guard = null } = {}) {
   const names = new Set(db.tables.map((table) => table.name));
   const unknown = Object.keys(tables).filter((name) => !names.has(name));
   if (unknown.length) throw new Error(`Неизвестные таблицы: ${unknown.join(', ')}`);
   await db.transaction('rw', db.tables, async () => {
+    if (guard) await guard();
     await Promise.all(db.tables.map((table) => table.clear()));
     for (const [name, rows] of Object.entries(tables)) {
       if (rows?.length) await db.table(name).bulkAdd(rows);

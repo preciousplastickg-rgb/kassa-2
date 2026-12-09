@@ -4,6 +4,7 @@ import { DATA_REPLACED } from './app-events.js';
 import { maybeShowBackupWindow, snapshotBeforeMigration } from './backup.js';
 import { db, getSettings } from './db.js';
 import { askPersistentStorage, registerServiceWorker, showInstallGuide } from './install.js';
+import { autoImportPath } from './legacy-auto.js';
 import {
   currentDepth, firstShow, goBack, hasOverlay, hasUnsavedInput, initNav, isTab, navigate, parentKey, restart, switchTab, tabAt, tabIndex,
 } from './nav.js';
@@ -18,12 +19,15 @@ import { renderHome } from './screens/home.js';
 import { renderJournal, renderRecords } from './screens/journal.js';
 import { renderRecord } from './screens/record.js';
 import { renderDeleted } from './screens/deleted.js';
+import { renderCheck } from './screens/check.js';
+import { initCheckDot } from './check-dot.js';
 import { renderMore } from './screens/more.js';
 import { renderNewRecord } from './screens/new-record.js';
 import { renderObjects } from './screens/objects.js';
 import { renderObject } from './screens/object.js';
 import { renderReports } from './screens/reports.js';
 import { renderRestore } from './screens/restore.js';
+import { renderImport } from './screens/import.js';
 import { applyPlusSide, applyTheme } from './theme.js';
 import { el } from './ui/dom.js';
 import { plusAction, resetPlusAction } from './ui/plus.js';
@@ -37,6 +41,7 @@ const ROUTES = {
   '/records': { render: renderRecords, nav: (p) => p.get('tab') ?? 'journal' },
   '/record': { render: renderRecord, nav: (p) => p.get('tab') ?? 'journal' },
   '/deleted': { render: renderDeleted, nav: 'more' },
+  '/check': { render: renderCheck, nav: (p) => p.get('tab') ?? 'more' },
   '/objects': { render: renderObjects, nav: 'objects' },
   '/object': { render: renderObject, nav: (p) => p.get('tab') ?? 'objects' },
   '/reports': { render: renderReports, nav: 'reports' },
@@ -44,6 +49,7 @@ const ROUTES = {
   '/new': { render: renderNewRecord, nav: null, modal: true },
   '/backup': { render: renderBackup, nav: 'more' },
   '/restore': { render: renderRestore, nav: 'more', setup: true },
+  '/import': { render: renderImport, nav: 'more', setup: true },
   '/dir/wallets': { render: renderWallets, nav: 'more' },
   '/dir/people': { render: renderPeople, nav: 'more' },
   '/dir/parties': { render: renderParties, nav: 'more' },
@@ -175,7 +181,8 @@ attachSwipes(view, {
     underlay?.move(offset);
   },
   cancel: () => dropPeek(),
-  disabled: () => hasOverlay() || Boolean(document.querySelector('.install-screen')),
+  // [data-hold]: a screen that must not be left by a swipe (the automatic import while it runs).
+  disabled: () => hasOverlay() || Boolean(document.querySelector('.install-screen, #view [data-hold]')),
   allowed: () => {
     const { path } = currentRoute();
     const lastTab = tabAt(tabIndex(path) + 1) === null;
@@ -270,8 +277,11 @@ async function start() {
     leave: (key) => scrolls.set(key, view.scrollTop),
     enter: showRoute,
   });
-  firstShow(null);
+  // 2.0.0 in /stroy-cash/ opens on the import of the old base the first time (SPEC §11);
+  // otherwise null keeps the current address.
+  firstShow(await autoImportPath(settings));
   ready = true;
+  initCheckDot();
   showInstallGuide();
   // «Пора сделать бэкап» over the first screen, not over the install guide. It never
   // throws and is not waited for: the worker below registers meanwhile.
