@@ -116,6 +116,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
     walletManual: false,
     to_wallet_id: null,
     category_id: null,
+    // The expense category was chosen by hand (a chip, «+ Категория», a «за что» of another
+    // category, a preset, the record of an edit or «Повторить»), not filled by «Недавние»
+    // or a «Кто»: a «Кто» with no expenses keeps it (SPEC §6.2, by the user's request).
+    categoryManual: false,
     party_id: null,
     object_id: null,
     // The object of `/new?object=` (the object card's «+»): «Недавние» and «Кто» keep it
@@ -338,7 +342,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (mode === 'edit' && record.deleted_at) return leave('Запись удалена — сначала верните её');
     if (!canEditInForm(record, refs.all)) return leave(mode === 'edit' ? 'Эту запись форма пока не меняет' : 'Такую запись форма пока не повторяет');
     const fields = formFromRecord(record, refs.all, { mode, today, rateOnDate: rateRowOn });
-    Object.assign(state, fields, { typed: { ...fields.typed }, walletManual: true, keypadOpen: false, target: 'amount' });
+    Object.assign(state, fields, {
+      typed: { ...fields.typed }, walletManual: true, categoryManual: Boolean(fields.category_id), keypadOpen: false, target: 'amount',
+    });
     noteInput.value = state.note;
     // A debt has no wallet: «Оплачено» then starts from the last one used.
     if (!state.wallet_id) state.wallet_id = defaultWallet(refs.expenses, usable) ?? refs.wallets.find((row) => row.kind === 'money')?.id ?? null;
@@ -354,6 +360,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const preset = presetCategory ? category(presetCategory) : null;
     if (preset && refs.outCategories.includes(preset)) {
       state.category_id = preset.id;
+      state.categoryManual = true;
       if (preset.object_rule === 'hidden' || preset.car_field) state.object_id = null;
     }
   }
@@ -527,8 +534,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
     // An edit never changes the kind (delete and enter anew, plan D6).
     if (!kind || kind === state.kind || mode === 'edit' || waiting) return;
     Object.assign(state, {
-      kind, debt: false, category_id: null, party_id: null, object_id: kind === 'out' ? state.objectManual : null, car_id: null, purpose_id: null,
-      tag_ids: [], source: null, to_wallet_id: null, to_currency: state.currency, categoryOpen: false, flash: null, walletManual: false,
+      kind, debt: false, category_id: null, categoryManual: false, party_id: null, object_id: kind === 'out' ? state.objectManual : null, car_id: null,
+      purpose_id: null, tag_ids: [], source: null, to_wallet_id: null, to_currency: state.currency, categoryOpen: false, flash: null, walletManual: false,
     });
     state.typed.to_amount = '';
     state.typed.qty = '';
@@ -554,6 +561,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // «+»; tags are not taken.
   function applyCombo(record) {
     state.category_id = record.category_id;
+    state.categoryManual = false;
     state.party_id = record.party_id;
     state.object_id = state.objectManual ? objectFor(record.category_id, state.objectManual) : record.object_id;
     state.car_id = record.car_id;
@@ -563,14 +571,20 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   // «Кто»: their last category, object, for what and wallet; no history — categories open.
+  // No history and a category chosen by hand: it stays, with its car, «за что» and object
+  // (SPEC §6.2, by the user's request: «Авто бартер» → a car → a new «Кто»).
   function applyParty(partyId) {
     const last = refs.expenses.find((row) => row.party_id === partyId);
     if (last) {
       applyCombo(last);
       return;
     }
+    if (state.categoryManual && state.category_id) {
+      state.party_id = partyId;
+      return;
+    }
     Object.assign(state, {
-      party_id: partyId, category_id: null, object_id: state.objectManual, car_id: null, purpose_id: null, categoryOpen: true,
+      party_id: partyId, category_id: null, categoryManual: false, object_id: state.objectManual, car_id: null, purpose_id: null, categoryOpen: true,
     });
   }
 
@@ -897,6 +911,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // object follows the category's rule; a chosen «за что» of another category goes,
   // unless this form added it and it is unused: then it moves along (plan 2.6).
   function setCategory(id) {
+    state.categoryManual = true;
     if (state.category_id === id) return;
     state.category_id = id;
     state.object_id = objectFor(id, state.object_id ?? state.objectManual);

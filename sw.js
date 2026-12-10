@@ -3,7 +3,7 @@
 // Several apps share the github.io origin (1.7.x, the preview, later 2.0.0), so the
 // cache carries the folder it serves and a worker deletes only its own old caches
 // (SPEC §3, CLAUDE.md invariant 13).
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const FOLDER = new URL(self.registration.scope).pathname.split('/').filter(Boolean).pop() ?? 'root';
 const PREFIX = `kassa2-${FOLDER}-`;
 const CACHE = `${PREFIX}${VERSION}`;
