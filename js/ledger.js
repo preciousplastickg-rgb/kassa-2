@@ -30,7 +30,7 @@ export const RECORD_TABLES = ['records', 'rates', 'wallets', 'categories', 'part
 // Scope of a merge of directory rows (dict.mergeEntry → reassignRefs): templates point at rows too.
 export const MERGE_TABLES = [...RECORD_TABLES, 'templates'];
 // Writers that refuse to act on replaced data (checkStarted reads settings).
-const STARTED_TABLES = [...RECORD_TABLES, 'settings'];
+export const STARTED_TABLES = [...RECORD_TABLES, 'settings'];
 
 const CODES = new Set(CURRENCIES.map((currency) => currency.code));
 const symbolOf = (code) => currencyInfo(code)?.symbol ?? code;
@@ -865,6 +865,59 @@ export async function reassignRefs(table, fromId, intoId) {
     }
     return moved;
   }, (moved) => moved.records);
+}
+
+// The car's object changes (SPEC §8.3 «Машины в справочниках»; dict.setCarObject calls
+// it inside its own transaction, together with the car card). The records this file
+// would re-derive on their next save (checkRecord: a car_field category takes the car's
+// object) move now: car_id = carId, a car_field category, object_id = fromObjectId (null
+// too), deleted ones included. Each gets toObjectId with updated_at and a 'car-object'
+// audit row; numbers stay. dependent: the records of the car's own wallet — flatten
+// reads the car's object for «Разница по бартеру» (pivot.js), so the store recomputes
+// them. → { moved: [{ before, after }], dependent: [ids] }
+export async function moveCarRecords(carId, fromObjectId, toObjectId) {
+  if (!carId || !toObjectId) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+  const from = fromObjectId ?? null;
+  return write(RECORD_TABLES, async () => {
+    const carFields = new Set((await db.categories.toArray()).filter((row) => row.car_field).map((row) => row.id));
+    const moved = [];
+    if (from !== toObjectId) {
+      for (const row of await db.records.where('car_id').equals(carId).toArray()) {
+        if (!carFields.has(row.category_id) || (row.object_id ?? null) !== from) continue;
+        moved.push({ before: row, after: await updateRow('records', row.id, { object_id: toObjectId }, 'car-object') });
+      }
+    }
+    const dependent = await db.records.where('wallet_id').equals(carId).primaryKeys();
+    return { moved, dependent };
+  }, ({ moved, dependent }) => [...moved.map(({ after }) => after.id), ...dependent]);
+}
+
+// Same stored row: every field equal (JSON per value, rows are plain data).
+function sameRow(a, b) {
+  if (!a || !b) return false;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((key) => sameValue(a[key], b[key]));
+}
+
+// Undo of moveCarRecords (the toast «Отменить»): every moved record back exactly as it
+// was (same updated_at) with an 'undo' audit row. A record changed since (edited,
+// deleted, restored) → 'stale' and nothing changes: the undo is all or nothing.
+// → ids of the records put back
+export async function undoCarRecords(moved = []) {
+  return write(STARTED_TABLES, async () => {
+    await checkStarted();
+    const current = [];
+    for (const { before, after } of moved) {
+      const row = await db.records.get(before.id);
+      if (!sameRow(row, after)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+      current.push(row);
+    }
+    for (const [index, { before }] of moved.entries()) {
+      await db.records.put(before);
+      await writeAudit('records', before.id, 'undo', current[index], before);
+    }
+    return moved.map(({ before }) => before.id);
+  }, (ids) => ids);
 }
 
 // Rates (SPEC §4.3) ---------------------------------------------------------------

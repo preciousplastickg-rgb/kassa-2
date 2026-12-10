@@ -1,6 +1,7 @@
 // Ещё (SPEC §6.5, stage 2 plan 2.3): directories, rates, backup, settings that apply at
 // once, «Удалить все данные» (on demo data «Начать со своими данными») and the version.
-// Items of later stages («Проверить», «Займы», «Машины», …) appear with their stage.
+// Items of later stages («Займы», «Регулярные», …) appear with their stage; «Машины» of
+// «Справочники» since 0.4.4 (SPEC §8.3 «Машины в справочниках»).
 import { uncheckedMinuses } from '../check-dot.js';
 import { getSettings } from '../db.js';
 import { updateSettings } from '../ledger.js';
@@ -125,6 +126,7 @@ export function renderMore({ view, isCurrent }) {
       link('Люди', '#/dir/people', 'more-people', ['person', 'indigo']),
       link('Кому и от кого', '#/dir/parties', 'more-parties', ['people', 'teal']),
       link('Объекты', '#/dir/objects', 'more-objects', ['building', 'orange']),
+      link('Машины', '#/dir/cars', 'more-cars', ['car', 'green']),
       link('Категории', '#/dir/categories?kind=out', 'more-categories', ['list', 'purple']),
       link('Метки', '#/dir/tags', 'more-tags', ['tag', 'brown']),
     ]),

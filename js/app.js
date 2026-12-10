@@ -11,7 +11,7 @@ import {
 import { renderBackup } from './screens/backup.js';
 import { renderCategories, renderCategory } from './screens/dir-categories.js';
 import {
-  renderObjectsDir, renderParties, renderPeople, renderTags, renderWallets,
+  renderCars, renderObjectsDir, renderParties, renderPeople, renderTags, renderWallets,
 } from './screens/dir-list.js';
 import { renderCurrencyRates, renderRates } from './screens/rates.js';
 import { clearStartDraft, renderStart, renderWelcome } from './screens/first-run.js';
@@ -54,6 +54,7 @@ const ROUTES = {
   '/dir/people': { render: renderPeople, nav: 'more' },
   '/dir/parties': { render: renderParties, nav: 'more' },
   '/dir/objects': { render: renderObjectsDir, nav: 'more' },
+  '/dir/cars': { render: renderCars, nav: 'more' },
   '/dir/tags': { render: renderTags, nav: 'more' },
   '/dir/categories': { render: renderCategories, nav: 'more' },
   '/dir/category': { render: renderCategory, nav: 'more' },

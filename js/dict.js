@@ -1,14 +1,17 @@
 // Directories (SPEC §5, §8): wallets and people, кто, objects, categories, «за что»,
 // tags. Adding, renaming, archive, finish, order, deleting unused rows and merging
-// (stage 3), adding from the record form (SPEC §6.2 «Добавить сразу», stage 4) — every
-// change with its audit_log row in one transaction (invariants 4, 5).
+// (stage 3), adding from the record form (SPEC §6.2 «Добавить сразу», stage 4), the
+// object and full title of a car (§8.3 «Машины в справочниках», 0.4.4) — every change
+// with its audit_log row in one transaction (invariants 4, 5).
 // Names are unique by the §8.1 norm within their scope (SPEC §8.3):
-// wallets and people among all non-car wallets, cars among cars, categories within
-// their kind, «за что» within a category, кто, objects and tags in the whole table.
+// wallets and people among all non-car wallets, cars among cars (names and card titles),
+// categories within their kind, «за что» within a category, кто, objects and tags in
+// the whole table.
 import { recordsChanged } from './changes.js';
 import { Dexie, PURPOSE_CODES, SERVICE_CATEGORY_CODES, db, insertRow, updateRow, writeAudit } from './db.js';
 import {
-  LedgerError, MERGE_TABLES, RECORD_TABLES, addOpenings, checkStarted, reassignRefs, toLedgerError,
+  LedgerError, MERGE_TABLES, RECORD_TABLES, STARTED_TABLES, addOpenings, checkStarted, moveCarRecords, reassignRefs, toLedgerError,
+  undoCarRecords,
 } from './ledger.js';
 import { CURRENCIES, pluralRu, todayIso } from './money.js';
 import { LIMITS, UNITS, cleanName, findSimilar, normFor, normalizeName } from './names.js';
@@ -255,24 +258,62 @@ export async function addWallet(fields, openings = [], { today = todayIso() } = 
   return result;
 }
 
+// Cars (SPEC §8.3 «Машины в справочниках») --------------------------------------------
+
+const isCar = (table, row) => table === 'wallets' && row?.kind === 'car';
+
+// A car is found by its name and by the title of its card (the form's car picker labels
+// a car by its title): the title counts as one more spelling of the car.
+export const carNames = (row) => ({ ...row, aliases: [...(row.aliases ?? []), row.car?.title].filter(Boolean) });
+
+// «Полное название» of a car is unique among the cars (archived included) by the §8.1
+// norm, against both the names and the titles of the OTHER cars — the picker shows it.
+// A title that is the car's own name adds no new spelling and is never refused (two
+// migrated cars may share a name). → the other car or null
+export function carTitleTwin(cars, title, self) {
+  const norm = normalizeName(title);
+  if (!norm || norm === normalizeName(self?.name ?? '')) return null;
+  return cars.find((other) => other.id !== self?.id
+    && (normalizeName(other.name) === norm || normalizeName(other.car?.title ?? '') === norm)) ?? null;
+}
+
+export function carTitleTakenText(twin) {
+  return `Такое название уже есть — у «${twin.name}»`;
+}
+
+// The tail of a toast after the car's records followed its object (setCarObject, an
+// archived car without an object brought back by addCar): « · записей перенесено: N»,
+// nothing when none moved.
+export function carMovedText(moved = []) {
+  return moved.length ? ` · записей перенесено: ${moved.length}` : '';
+}
+
 // Rename (SPEC §8.3). Same norm as the row itself → only the spelling changes. Taken by
 // another active row → 'name-taken'; by an archived one → 'name-archived'. A category
-// chip label that was the name follows the new name.
-export async function renameEntry(table, id, text) {
+// chip label that was the name follows the new name; so does the title of a car card
+// (a car's name is also checked against the titles of the other cars). options.carTitle:
+// the car's title to set as it is (the undo of a rename puts the old one back).
+export async function renameEntry(table, id, text, { carTitle } = {}) {
   checkTable(table);
   const { name, norm } = checkName(table, text);
   return db.transaction('rw', txTables(table), async () => {
     const row = await db.table(table).get(id);
     if (!row) throw notFound();
-    if (row.name === name) return row;
+    const car = isCar(table, row);
+    if (row.name === name && !(car && carTitle !== undefined && carTitle !== (row.car?.title ?? null))) return row;
     const ownNorm = row.norm ?? normFor(table, row.name);
     if (norm !== ownNorm) {
-      const others = (await scopeRows(table, row)).filter((other) => other.id !== id);
+      let others = (await scopeRows(table, row)).filter((other) => other.id !== id);
+      if (car) others = others.map(carNames);
       const { same } = findSimilar(others, name, { party: table === 'parties' });
       if (same && !isArchived(table, same)) throw new LedgerError(NAME_TAKEN, { code: 'name-taken', field: 'name', details: { row: same } });
       if (same) throw new LedgerError(NAME_ARCHIVED, { code: 'name-archived', field: 'name', details: { row: same } });
     }
     const changes = { name };
+    if (car && row.car) {
+      if (carTitle !== undefined) changes.car = { ...row.car, title: carTitle };
+      else if (row.car.title === row.name) changes.car = { ...row.car, title: name };
+    }
     if (table === 'categories') {
       // The «Приход» chips show the name (new-record.js quickIn).
       if (normalizeName(name) !== normalizeName(row.name)) checkBossSource(row.kind, name);
@@ -289,7 +330,7 @@ export async function renameEntry(table, id, text) {
 }
 
 const EDITABLE = {
-  wallets: ['currency', 'note'],
+  wallets: ['currency', 'note', 'title'],
   parties: ['phone', 'note'],
   objects: ['note'],
   categories: ['short', 'object_rule', 'party_required'],
@@ -297,9 +338,11 @@ const EDITABLE = {
   tags: [],
 };
 
-// Other fields of a row: wallets { currency, note }, parties { phone, note }, objects
-// { note }, categories { short, object_rule, party_required }, purposes { unit }.
-// Locked categories keep their rules ('protected').
+// Other fields of a row: wallets { currency, note, title }, parties { phone, note },
+// objects { note }, categories { short, object_rule, party_required }, purposes { unit }.
+// Locked categories keep their rules ('protected'). title — only of a car: «Полное
+// название» of its card (≤ 80, empty → the name), unique as carTitleTwin says
+// ('title-taken').
 export async function updateEntry(table, id, changes = {}) {
   checkTable(table);
   const keys = Object.keys(changes);
@@ -328,10 +371,20 @@ export async function updateEntry(table, id, changes = {}) {
         if (key === 'object_rule' && !OBJECT_RULES.includes(value)) throw new LedgerError('Неизвестное правило', { code: 'invalid', field: key });
         if (key === 'party_required' && typeof value !== 'boolean') throw new LedgerError('Неизвестное правило', { code: 'invalid', field: key });
         clean[key] = value;
+      } else if (key === 'title') {
+        if (!isCar(table, row)) throw new LedgerError('Это поле здесь не меняется', { code: 'invalid', field: key });
+        const title = cleanName(value);
+        if (title.length > LIMITS.name) throw new LedgerError(`Не длиннее ${LIMITS.name} знаков`, { code: 'name-long', field: key });
+        clean.title = title || row.name; // an empty title means the name itself
+        const twin = carTitleTwin(await scopeRows('wallets', { kind: 'car' }), clean.title, row);
+        if (twin) throw new LedgerError(carTitleTakenText(twin), { code: 'title-taken', field: key, details: { row: twin } });
       }
     }
-    if (keys.every((key) => clean[key] === row[key])) return row;
-    return updateRow(table, id, clean);
+    const stored = (key) => (key === 'title' ? row.car?.title ?? null : row[key]);
+    if (keys.every((key) => clean[key] === stored(key))) return row;
+    const { title, ...fields } = clean;
+    if ('title' in clean) fields.car = { ...(row.car ?? newCarCard(row.name, null)), title };
+    return updateRow(table, id, fields);
   });
 }
 
@@ -782,20 +835,21 @@ function newCarCard(title, objectId) {
   };
 }
 
-// A car is found by its name and by the title of its card (the form labels a car by title).
-const carNames = (row) => ({ ...row, aliases: [...(row.aliases ?? []), row.car?.title].filter(Boolean) });
-
-// A car wallet from the form (SPEC §6.2 «Добавить сразу»). fields { name, object_id?,
-// currency? = 'KGS' }. The name is unique among the cars, archived included (it may be a
-// money wallet's, a person's or a party's too). A car of that name or title: active →
-// taken, object_id ignored (migrated cars may share a name: the first active one);
-// archived → back at the end of the cars with its own object (none → the given one).
-// A new car needs its object ('need-object'): ledger.js takes the object of the car's
-// records from car.object_id; a finished object is allowed. → { row, taken, revived }
+// A car wallet from the form (SPEC §6.2 «Добавить сразу») and «+ Новая машина» (§8.3).
+// fields { name, object_id?, currency? = 'KGS' }. The name is unique among the cars,
+// archived included (it may be a money wallet's, a person's or a party's too). A car of
+// that name or title: active → taken, object_id ignored (migrated cars may share a name:
+// the first active one); archived → back at the end of the cars with its own object. An
+// archived car with no object gets the given one, and its records follow as with
+// setCarObject (ledger.moveCarRecords from «no object», same transaction): otherwise they
+// would stay without an object until their next save. A new car needs its object
+// ('need-object'): ledger.js takes the object of the car's records from car.object_id; a
+// finished object is allowed. After the commit the moved records and the car's own
+// wallet records go to js/changes.js. → { row, taken, revived, moved: [{ before, after }] }
 export async function addCar(fields = {}) {
   const { name, norm } = checkName('wallets', fields.name);
   const objectId = fields.object_id ?? null;
-  return formWrite('добавить', txTables('wallets', 'objects'), async () => {
+  const result = await formWrite('добавить', RECORD_TABLES, async () => {
     const cars = await scopeRows('wallets', { kind: 'car' });
     const { same: match } = findSimilar(cars.map(carNames), name);
     const same = match ? cars.find((row) => row.id === match.id) : null;
@@ -806,8 +860,12 @@ export async function addCar(fields = {}) {
     const position = (await maxPosition('wallets', 'car')) + 1;
     if (same) {
       const changes = { archived: false, position };
-      if (!same.car?.object_id && objectId) changes.car = { ...newCarCard(same.name, null), ...(same.car ?? {}), object_id: objectId };
-      return { row: await updateRow('wallets', same.id, changes, 'unarchive'), taken: false, revived: true };
+      let follow = { moved: [], dependent: [] };
+      if (!same.car?.object_id && objectId) {
+        changes.car = { ...newCarCard(same.name, null), ...(same.car ?? {}), object_id: objectId };
+        follow = await moveCarRecords(same.id, null, objectId);
+      }
+      return { row: await updateRow('wallets', same.id, changes, 'unarchive'), taken: false, revived: true, ...follow };
     }
     if (!objectId) throw new LedgerError('Выберите объект машины', { code: 'need-object', field: 'object' });
     const row = await insertRow('wallets', {
@@ -816,6 +874,78 @@ export async function addCar(fields = {}) {
     });
     return { row, taken: false, revived: false };
   });
+  const { moved = [], dependent = [], ...change } = result;
+  const ids = [...moved.map(({ after }) => after.id), ...dependent];
+  if (!Dexie.currentTransaction && ids.length) recordsChanged(ids);
+  return { ...change, moved };
+}
+
+// «Объект машины» in Ещё → Справочники → Машины (SPEC §8.3 «Машины в справочниках»).
+// ONE transaction: the car card's object_id and, through ledger.moveCarRecords, the
+// car's records that sit on its old object (car_id = this car, a car_field category,
+// object_id = the car's old object — none only when the car had none — deleted ones
+// too) — each with updated_at and an audit row, numbers kept. Its other records stay:
+// ledger.js gives them the car's object on their next save. A finished object is allowed (as in addCar). The same
+// object → nothing is written (changed: false). Refusals: 'not-found' (car or object),
+// not a car → 'invalid'. After the commit the moved records and the records of the car's
+// own wallet (flatten reads the car's object, «Разница по бартеру») go to js/changes.js.
+// → { changed, before, after (car rows), object, moved: [{ before, after }] }
+export async function setCarObject(id, objectId) {
+  let result;
+  try {
+    result = await db.transaction('rw', RECORD_TABLES, async () => {
+      const before = id ? await db.wallets.get(id) : null;
+      if (!before) throw notFound();
+      if (before.kind !== 'car') throw new LedgerError('Это не машина', { code: 'invalid' });
+      const object = objectId ? await db.objects.get(objectId) : null;
+      if (!object) throw new LedgerError('Объект не найден', { code: 'not-found', field: 'object' });
+      const from = before.car?.object_id ?? null;
+      if (from === object.id) return { changed: false, before, after: before, object, moved: [], dependent: [] };
+      const { moved, dependent } = await moveCarRecords(before.id, from, object.id);
+      const car = { ...(before.car ?? newCarCard(before.name, null)), object_id: object.id };
+      const after = await updateRow('wallets', before.id, { car }, 'car-object');
+      return { changed: true, before, after, object, moved, dependent };
+    });
+  } catch (error) {
+    throw toLedgerError(error);
+  }
+  const { dependent, ...change } = result;
+  const ids = [...change.moved.map(({ after }) => after.id), ...dependent];
+  if (!Dexie.currentTransaction && ids.length) recordsChanged(ids);
+  return change;
+}
+
+// Same stored row: every field equal (JSON per value, rows are plain data).
+function sameStored(a, b) {
+  if (!a || !b) return false;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((key) => JSON.stringify(a[key] ?? null) === JSON.stringify(b[key] ?? null));
+}
+
+// «Отменить» of setCarObject: the car and exactly the moved records back as they were
+// (same updated_at), audit 'undo', in one transaction. The car or a moved record
+// changed since, or the data replaced → 'stale', nothing changes. → the car row
+export async function undoCarObject(change) {
+  if (!change?.changed) return change?.before ?? null;
+  let dependent;
+  try {
+    dependent = await db.transaction('rw', STARTED_TABLES, async () => {
+      await checkStarted();
+      const current = await db.wallets.get(change.before.id);
+      if (!sameStored(current, change.after)) {
+        throw new LedgerError('Машина уже изменена — отменять нечего', { code: 'stale' });
+      }
+      await undoCarRecords(change.moved);
+      await db.wallets.put(change.before);
+      await writeAudit('wallets', change.before.id, 'undo', current, change.before);
+      return db.records.where('wallet_id').equals(change.before.id).primaryKeys();
+    });
+  } catch (error) {
+    throw toLedgerError(error);
+  }
+  const ids = [...change.moved.map(({ before }) => before.id), ...dependent];
+  if (!Dexie.currentTransaction && ids.length) recordsChanged(ids);
+  return change.before;
 }
 
 // An unused «за что» added in the form follows the record's new category (SPEC §6.2

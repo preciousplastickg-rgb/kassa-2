@@ -16,7 +16,7 @@ import { PURPOSE_CODES, SERVICE_CATEGORY_CODES, db } from '../db.js';
 import { balanceAt as balanceOf } from '../debts.js';
 import { canEditInForm, partyLabel, toastText } from '../describe.js';
 import {
-  BOSS_SOURCE_LABEL, addCar, addFromForm, archivedElsewhereText, bossSourceTaken, chipTakenText, chipTwin, movePurpose,
+  BOSS_SOURCE_LABEL, addCar, addFromForm, archivedElsewhereText, bossSourceTaken, carMovedText, chipTakenText, chipTwin, movePurpose,
 } from '../dict.js';
 import {
   BOSS_SOURCE, WINDOW_MS, buildDraft, currencyCodes, defaultSource, defaultWallet, formFromRecord, frequentKeys, recentCombos,
@@ -373,11 +373,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function tag(id) { return refs?.tagById.get(id) ?? null; }
   function usable(id) { return Boolean(id && refs?.wallets.some((row) => row.id === id)); }
   // Stage 2 archives rows and finishes objects: chips built from past records skip them
-  // (they stay reachable through «Ещё…»).
+  // (they stay reachable through «Ещё…»). A car archived in «Ещё → Справочники → Машины»
+  // too (0.4.4): its chip and picker row are gone, a combination must not bring it back.
   function offeredParty(id) { return Boolean(id) && !party(id)?.archived; }
   function offeredCombo(record) {
     return !party(record.party_id)?.archived && !purpose(record.purpose_id)?.archived && !category(record.category_id)?.archived
-      && object(record.object_id)?.status !== 'done';
+      && object(record.object_id)?.status !== 'done' && !wallet(record.car_id)?.archived;
   }
 
   // The rate of a currency on a date: the latest date ≤ d, then the latest entered (SPEC §4.1).
@@ -558,13 +559,15 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // A recent combination: who, object, for what, with its category and wallet. A
   // wallet chosen by hand stays (SPEC §6.2), so does the object of the object card's
-  // «+»; tags are not taken.
+  // «+»; tags are not taken. An archived car is not taken either (§6.2 «Архив в форме»):
+  // the «Кто» chip replays the party's last expense even when «Недавние» hide it, so the
+  // «Машина» field asks for a car instead.
   function applyCombo(record) {
     state.category_id = record.category_id;
     state.categoryManual = false;
     state.party_id = record.party_id;
     state.object_id = state.objectManual ? objectFor(record.category_id, state.objectManual) : record.object_id;
-    state.car_id = record.car_id;
+    state.car_id = wallet(record.car_id)?.archived ? null : record.car_id;
     state.purpose_id = record.purpose_id;
     if (!state.walletManual && usable(record.wallet_id)) state.wallet_id = record.wallet_id;
     state.categoryOpen = false;
@@ -639,7 +642,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const job = table === 'car' ? addCar(fields) : addFromForm(table, fields);
     inflight.add(job);
     try {
-      const { row, taken, revived } = await job;
+      const { row, taken, revived, moved = [] } = await job;
       if (!isCurrent()) return row.id; // the form is gone: the row stays, nothing to show
       acceptRow(table === 'car' ? 'wallets' : table, row);
       if (table === 'purposes' && !taken && !revived) {
@@ -649,7 +652,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       // Told once the picker is gone: a toast shown now would go into its dialog and
       // leave with it (js/ui/toast.js).
       if (revived) {
-        notice = table === 'objects' ? `Снова в работе: «${row.name}»` : `Возвращено из архива: «${row.car?.title ?? row.name}»`;
+        notice = table === 'objects' ? `Снова в работе: «${row.name}»` : `Возвращено из архива: «${row.car?.title ?? row.name}»${carMovedText(moved)}`;
         if (!document.querySelector('dialog[open] .picker')) flushNotice(); // the picker was closed while writing
       }
       return row.id;

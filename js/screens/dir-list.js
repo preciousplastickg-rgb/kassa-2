@@ -1,15 +1,18 @@
 // Directories under Ещё (SPEC §5, §8.3; stage 2 plan 2.4, 2.5): Кошельки, Люди, Кто,
 // Объекты, Метки, and the card of one row (dir-categories.js uses it for «за что»).
 // Stage 3 (plan 2.9): «Объединить с…» in the card of кто, «за что» and метки.
+// 0.4.4 (SPEC §8.3 «Машины в справочниках»): Машины — the list and the card of a car
+// (its object, full title, note); the barter flows of a car come in stage 6.
 // Screens never write to the database themselves: every change goes through dict.js
 // or ledger.js (invariant 4), and a screen re-renders only while it is still shown.
 import { SERVICE_CATEGORY_CODES, db, getSettings } from '../db.js';
 import {
-  LIMITS, UNITS, addEntry, addWallet, archiveEntry, archivedElsewhere, archivedElsewhereText, chipTakenText, chipTwin, deleteEntry,
-  findSimilar, finishObject, isArchived, isDeletable, isLocked, isMergeable, matchesSearch, mergeConfirmText, mergeEntry,
-  moveEntry, renameEntry, reopenObject, restoreEntry, scopeRows, unarchiveEntry, updateEntry, whereUsed,
+  LIMITS, UNITS, addCar, addEntry, addFromForm, addWallet, archiveEntry, archivedElsewhere, archivedElsewhereText, carMovedText, carNames,
+  carTitleTakenText, carTitleTwin, chipTakenText, chipTwin, deleteEntry, findSimilar, finishObject, isArchived, isDeletable, isLocked,
+  isMergeable, matchesSearch, mergeConfirmText, mergeEntry, moveEntry, renameEntry, reopenObject, restoreEntry, scopeRows,
+  setCarObject, unarchiveEntry, undoCarObject, updateEntry, whereUsed,
 } from '../dict.js';
-import { addOpenings } from '../ledger.js';
+import { LedgerError, addOpenings } from '../ledger.js';
 import { CURRENCIES, currencyInfo, formatDate, formatMoney, todayIso } from '../money.js';
 import { normalizeName } from '../names.js';
 import { replaceParams } from '../nav.js';
@@ -80,10 +83,11 @@ export function currencyLabel(code) {
 
 // The line under a typed name (SPEC §8.1): an active twin blocks saving, an archived
 // one comes back from the archive on add (rename into it is refused), a similar one
-// is only named. rowsPromise: the rows of the name's scope, archived included.
+// is only named. rowsPromise: the rows of the name's scope, archived included. Cars
+// are matched by their name and the title of their card (dict.carNames).
 export function nameCheck(table, rowsPromise, { selfId = null, wallet = null } = {}) {
   return (name) => rowsPromise.then((rows) => {
-    const others = rows.filter((row) => row.id !== selfId);
+    const others = rows.filter((row) => row.id !== selfId).map((row) => (row.kind === 'car' ? carNames(row) : row));
     const { same, similar } = findSimilar(others, name, { party: table === 'parties' });
     if (same && !isArchived(table, same)) return { error: NAME_TAKEN };
     // wallet: { kind, boss } of a wallet or person being added (dict.addEntry refuses it too).
@@ -237,10 +241,12 @@ export async function renameFlow(table, row) {
   if (!name || name === row.name) return;
   await renameEntry(table, row.id, name);
   refreshActive();
+  // A car's title may have followed its name: the undo puts the old title back as well.
+  const options = table === 'wallets' && row.kind === 'car' && row.car ? { carTitle: row.car.title ?? null } : {};
   toast('Переименовано', {
     actionLabel: 'Отменить',
     onAction: () => attempt(async () => {
-      await renameEntry(table, row.id, row.name);
+      await renameEntry(table, row.id, row.name, options);
       refreshActive();
     }),
   });
@@ -398,6 +404,125 @@ async function editUnitFlow(row) {
   toast('Сохранено');
 }
 
+// Cars (SPEC §8.3 «Машины в справочниках») ------------------------------------------
+
+const isCarRow = (table, row) => table === 'wallets' && row?.kind === 'car';
+const NO_CAR_OBJECT = 'объект не выбран';
+
+// The object of a car in words: «Север», «Север · завершён», '' when none.
+function carObjectText(row, objectById) {
+  const object = objectById.get(row.car?.object_id ?? null);
+  if (!object) return '';
+  return object.status === 'done' ? `${object.name} · завершён` : object.name;
+}
+
+// «Похоже на» rows, the closest first (one name starts with the other), as in the form.
+function similarRows(rows, name) {
+  const target = normalizeName(name);
+  const close = (row) => [row.norm ?? normalizeName(row.name), ...(row.aliases ?? []).map(normalizeName)]
+    .some((value) => value && (value.startsWith(target) || target.startsWith(value)));
+  return findSimilar([...rows.filter(close), ...rows.filter((row) => !close(row))], name).similar;
+}
+
+// «Добавить объект «…»» of the picker: written at once by dict.js, as in the form
+// (SPEC §6.2 «Добавить сразу»). → id | { error } | undefined
+async function addObjectInline(name) {
+  try {
+    const { row } = await addFromForm('objects', { name });
+    return row.id;
+  } catch (error) {
+    if (error instanceof LedgerError && error.code !== 'write-failed') return { error: error.message };
+    showError(error);
+    return undefined;
+  }
+}
+
+// «Объект машины»: the choices of the form's step (new-record.js addCarInline) — the
+// objects in work, then the finished ones (chosen as they are, never reopened), and
+// «Добавить объект «…»». objects: read before the tap, so the picker opens in it.
+// → the object id, or null when closed.
+function pickCarObject(objects, selectedId = null) {
+  const active = objects.filter((row) => row.status !== 'done').sort(byPosition);
+  const done = objects.filter((row) => row.status === 'done').sort(byPosition);
+  const items = [
+    ...active.map((row) => ({ id: row.id, label: row.name })),
+    ...done.map((row) => ({ id: row.id, label: row.name, group: 'Завершённые' })),
+  ];
+  return openPicker({
+    title: 'Объект машины',
+    items,
+    selectedId,
+    creates: [{ label: 'Добавить объект', testid: 'picker-create', run: (name) => addObjectInline(name) }],
+    createCheck: (name) => (name.length > LIMITS.name ? { error: `Не длиннее ${LIMITS.name} знаков` } : null),
+    similar: (name) => similarRows(active, name).map((row) => ({ id: row.id, label: row.name })),
+  }).then((id) => (typeof id === 'string' && id ? id : null));
+}
+
+// Change the object of a car: the car and the records that follow it, at once and with
+// «Отменить» (dict.setCarObject); the same object writes nothing.
+async function carObjectFlow(row, objects) {
+  const objectId = await pickCarObject(objects, row.car?.object_id ?? null);
+  if (!objectId || objectId === (row.car?.object_id ?? null)) return;
+  const change = await setCarObject(row.id, objectId);
+  refreshActive();
+  if (!change.changed) return;
+  toast(`Объект машины: «${change.object.name}»${carMovedText(change.moved)}`, {
+    actionLabel: 'Отменить',
+    onAction: () => attempt(async () => {
+      await undoCarObject(change);
+      refreshActive();
+    }),
+  });
+}
+
+// «Полное название»: what the form's car picker shows. Empty → the name.
+async function editCarTitleFlow(row) {
+  const cars = scopeRows('wallets', { kind: 'car' });
+  const current = row.car?.title || row.name;
+  const value = await openNameSheet({
+    title: 'Полное название',
+    value: current,
+    placeholder: row.name,
+    maxLength: LIMITS.name,
+    allowEmpty: true,
+    check: (title) => cars.then((rows) => {
+      const twin = carTitleTwin(rows, title, row);
+      return twin ? { error: carTitleTakenText(twin) } : {};
+    }),
+  });
+  if (value === undefined || (value || row.name) === current) return;
+  await updateEntry('wallets', row.id, { title: value });
+  refreshActive();
+  toast('Сохранено');
+}
+
+// «+ Новая машина»: the name, then «Объект машины» (closed → no car), then dict.addCar
+// (currency: its default, сом). The name of an active car is refused; of an archived
+// one brings it back (with its own object — no picker — when it has one; one without an
+// object gets the chosen one, and its records without an object follow it).
+async function addCarFlow() {
+  const rows = scopeRows('wallets', { kind: 'car' });
+  const objects = db.objects.toArray();
+  const name = await openNameSheet({
+    title: 'Новая машина', maxLength: LIMITS.name, submitLabel: 'Дальше', check: nameCheck('wallets', rows),
+  });
+  if (!name) return;
+  const { same } = findSimilar((await rows).map(carNames), name);
+  if (same && !same.archived) {
+    toast(NAME_TAKEN);
+    return;
+  }
+  let objectId = null;
+  if (!same?.car?.object_id) {
+    objectId = await pickCarObject(await objects);
+    if (!objectId) return;
+  }
+  const { row, taken, revived, moved } = await addCar({ name, object_id: objectId });
+  refreshActive();
+  if (taken) toast(NAME_TAKEN);
+  else toast(revived ? `Возвращено из архива: «${row.name}»${carMovedText(moved)}` : `Добавлено: «${row.name}»`);
+}
+
 // The row card (plan 2.5) -----------------------------------------------------------
 
 async function cardData(table, id) {
@@ -405,10 +530,14 @@ async function cardData(table, id) {
   if (!row) return null;
   const deletable = isDeletable(table, row) && !(table === 'objects' && row.is_general);
   const usage = deletable ? await whereUsed(table, id) : null;
-  const openings = table === 'wallets' ? await walletOpenings(id) : [];
+  const car = isCarRow(table, row);
+  // A car has no openings (debts.js: a car wallet's balance has no opening rule).
+  const openings = table === 'wallets' && !car ? await walletOpenings(id) : [];
   const place = table === 'wallets' ? await orderPlace(table, row) : null;
   const mergeItems = await mergeTargets(table, row);
-  return { row, deletable, usage, openings, place, mergeItems };
+  // A car: the objects for its fact and the «Объект машины» picker (opened in the tap).
+  const objects = car ? await db.objects.toArray() : [];
+  return { row, deletable, usage, openings, place, mergeItems, objects };
 }
 
 function fact(label, value, { action = null, onClick = null, testid = null } = {}) {
@@ -428,8 +557,9 @@ function actionButton(action, label, onClick, { danger = false } = {}) {
 const empty = (text) => el('span', { class: 'entry-empty' }, text);
 
 function cardContent(table, data, { sheet, refill }) {
-  const { row, deletable, usage, openings, place, mergeItems } = data;
+  const { row, deletable, usage, openings, place, mergeItems, objects } = data;
   const archived = isArchived(table, row);
+  const car = isCarRow(table, row);
   const locked = isLocked(table, row);
   // A choice that opens another sheet: this one closes first, in the same tap.
   const then = (flow) => () => {
@@ -441,7 +571,19 @@ function cardContent(table, data, { sheet, refill }) {
   const actions = [];
   const notes = [];
 
-  if (table === 'wallets') {
+  if (car) {
+    const objectById = new Map(objects.map((object) => [object.id, object]));
+    facts.push(fact('Объект машины', carObjectText(row, objectById) || empty('не выбран'), {
+      action: 'edit-car-object', testid: 'card-car-object', onClick: then(() => carObjectFlow(row, objects)),
+    }));
+    facts.push(fact('Полное название', row.car?.title || row.name, {
+      action: 'edit-car-title', testid: 'card-car-title', onClick: then(() => editCarTitleFlow(row)),
+    }));
+    facts.push(fact('Заметка', row.note || empty('нет'), {
+      action: 'edit-note',
+      onClick: then(() => editTextFlow(table, row, { field: 'note', title: 'Заметка', placeholder: 'Заметка', maxLength: LIMITS.note })),
+    }));
+  } else if (table === 'wallets') {
     if (row.boss) intro.push(el('p', { class: 'entry-note' }, BOSS_NOTE));
     facts.push(fact('Валюта по умолчанию', currencyLabel(row.currency).toLowerCase(), {
       action: 'edit-currency', onClick: then(() => editCurrencyFlow(row)),
@@ -474,7 +616,7 @@ function cardContent(table, data, { sheet, refill }) {
   actions.push(actionButton('rename', 'Переименовать', then(() => renameFlow(table, row))));
   if (mergeItems.length > 0) actions.push(actionButton('merge', 'Объединить с…', then(() => mergeFlow(table, row, mergeItems))));
 
-  if (table === 'wallets' && !archived) {
+  if (table === 'wallets' && !car && !archived) {
     const have = [...new Set(openings.map((record) => record.currency))];
     if (have.length < CURRENCIES.length) {
       actions.push(actionButton('add-opening', 'Добавить начальный остаток', then(() => addOpeningFlow(row, have))));
@@ -608,6 +750,23 @@ const SCREENS = {
     archivedLabel: 'Завершённые',
     archivedTestid: 'dir-done',
   },
+  // In the order of the form's car chips (new-record.js refs.cars); under the name — its object.
+  cars: {
+    route: '/dir/cars',
+    title: 'Машины',
+    table: 'wallets',
+    add: 'Новая машина',
+    run: () => addCarFlow(),
+    async load() {
+      const [rows, objects] = await Promise.all([db.wallets.where('kind').equals('car').toArray(), db.objects.toArray()]);
+      return {
+        active: rows.filter((row) => !row.archived).sort(byPosition),
+        archived: rows.filter((row) => row.archived).sort(byName),
+        objectById: new Map(objects.map((object) => [object.id, object])),
+      };
+    },
+    sub: (row, data) => carObjectText(row, data.objectById) || NO_CAR_OBJECT,
+  },
   tags: {
     route: '/dir/tags',
     title: 'Метки',
@@ -636,7 +795,7 @@ function renderDirectory(key, { view, params, isCurrent }) {
 
   const open = (row) => () => attempt(() => openEntryCard(spec.table, row));
   const row = (item, archived = false) => dirRow({
-    table: spec.table, row: item, sub: spec.sub(item), archived, onClick: open(item),
+    table: spec.table, row: item, sub: spec.sub(item, data), archived, onClick: open(item),
   });
 
   function draw() {
@@ -719,4 +878,8 @@ export function renderObjectsDir(context) {
 
 export function renderTags(context) {
   renderDirectory('tags', context);
+}
+
+export function renderCars(context) {
+  renderDirectory('cars', context);
 }
