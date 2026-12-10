@@ -214,7 +214,7 @@ function recordsText(count, first, last) {
 }
 
 function dirsText(c) {
-  return `Кошельков: ${c.wallets ?? 0}, людей: ${c.people ?? 0}, кто: ${c.parties ?? 0}, объектов: ${c.objects ?? 0}, `
+  return `Кошельков: ${c.wallets ?? 0}, людей: ${c.people ?? 0}, кому и от кого: ${c.parties ?? 0}, объектов: ${c.objects ?? 0}, `
     + `машин: ${c.cars ?? 0}, займов: ${c.loans ?? 0}, регулярных: ${c.templates ?? 0}`;
 }
 
@@ -564,7 +564,7 @@ export function renderImport({ view, params, isCurrent }) {
           el('p', { class: 'card-note im-note' }, 'Деньги этих людей — переводы «Шеф» ↔ кошелёк; выключено — отдельный заём.'),
           el('ul', { class: 'rows' }, bossRows)),
         merged.length > 0 && el('section', { class: 'card im-card' },
-          el('div', { class: 'card-head' }, el('h2', {}, 'Кто')),
+          el('div', { class: 'card-head' }, el('h2', {}, 'Кому и от кого')),
           el('p', { class: 'card-note im-note' }, 'Одинаковые имена сливаются в одно.'),
           el('ul', { class: 'rows' }, merged)),
         ...rest,

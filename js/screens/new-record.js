@@ -747,8 +747,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
     return { id: row.id, label: row.name, aliases: row.aliases ?? [] };
   }
 
-  // F4 «Кто» / «Кто дал».
-  function chooseParty(title = 'Кто') {
+  // F4 «Кому» / «От кого» (the «кто» field, SPEC §6.2).
+  function chooseParty(title = 'Кому') {
     const items = refs.parties.map(nameItem).sort((a, b) => a.label.localeCompare(b.label, 'ru'));
     pickName({
       title,
@@ -1435,7 +1435,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     return [
       recent.length > 0 && chipGroup({ label: 'Недавние', chips: recent, grid: true, testid: 'recents' }),
       chipGroup({
-        label: 'Кто',
+        label: 'Кому',
         chips: who,
         action: groupAction('Ещё…', () => chooseParty(), { testid: 'who-more', ariaLabel: 'Ещё: поиск и новый' }),
         rows: 2,
@@ -1492,9 +1492,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
         onClick: choose(() => { state.party_id = id; }),
       }));
       groups.push(chipGroup({
-        label: 'Кто дал',
+        label: 'От кого',
         chips: who,
-        action: groupAction('Ещё…', () => chooseParty('Кто дал'), { testid: 'who-more', ariaLabel: 'Ещё: поиск и новый' }),
+        action: groupAction('Ещё…', () => chooseParty('От кого'), { testid: 'who-more', ariaLabel: 'Ещё: поиск и новый' }),
         rows: 2,
         testid: 'who-group',
         field: 'party',

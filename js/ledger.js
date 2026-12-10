@@ -828,7 +828,7 @@ const MERGE_SCOPES = { parties: 'party_id', purposes: 'purpose_id', tags: 'tag_i
 // → { records: [ids], templates: count, loans: count, cars: count }
 export async function reassignRefs(table, fromId, intoId) {
   const field = MERGE_SCOPES[table];
-  if (!field) throw new LedgerError(`Объединять можно только кто, «за что» и метки`, { code: 'invalid' });
+  if (!field) throw new LedgerError('Объединять можно только «кому и от кого», «за что» и метки', { code: 'invalid' });
   if (!fromId || !intoId) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
   return write(MERGE_TABLES, async () => {
     const moved = { records: [], templates: 0, loans: 0, cars: 0 };

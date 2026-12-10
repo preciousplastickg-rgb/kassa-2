@@ -123,7 +123,7 @@ export function renderMore({ view, isCurrent }) {
     menu('Справочники', [
       link('Кошельки', '#/dir/wallets', 'more-wallets', ['wallet', 'blue']),
       link('Люди', '#/dir/people', 'more-people', ['person', 'indigo']),
-      link('Кто', '#/dir/parties', 'more-parties', ['people', 'teal']),
+      link('Кому и от кого', '#/dir/parties', 'more-parties', ['people', 'teal']),
       link('Объекты', '#/dir/objects', 'more-objects', ['building', 'orange']),
       link('Категории', '#/dir/categories?kind=out', 'more-categories', ['list', 'purple']),
       link('Метки', '#/dir/tags', 'more-tags', ['tag', 'brown']),

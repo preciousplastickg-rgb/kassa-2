@@ -35,7 +35,7 @@ function summaryCard(data) {
       summaryRow('Кошельков', summary.wallets),
       summaryRow('Людей', summary.people),
       summaryRow('Объектов', summary.objects),
-      summaryRow('Кто', summary.parties),
+      summaryRow('Кому и от кого', summary.parties),
       summary.created_at && summaryRow('Файл сделан', formatDateTime(summary.created_at))),
     summary.is_demo && el('p', { class: 'card-note summary-demo' }, 'Это демо-данные'));
 }

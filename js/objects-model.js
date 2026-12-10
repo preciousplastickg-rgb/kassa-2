@@ -10,7 +10,7 @@ import { shortName } from './names.js';
 import { periodRange, pivot } from './pivot.js';
 
 export const NONE = 'none';
-export const NO_PARTY = 'Без „кто“';
+export const NO_PARTY = 'Не указано, кому';
 export const NO_PURPOSE = 'Без „за что“';
 
 const COST = 'cost_kgs';

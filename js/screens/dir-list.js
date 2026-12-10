@@ -582,7 +582,7 @@ const SCREENS = {
   },
   parties: {
     route: '/dir/parties',
-    title: 'Кто',
+    title: 'Кому и от кого',
     table: 'parties',
     add: 'Новый контрагент',
     search: true,

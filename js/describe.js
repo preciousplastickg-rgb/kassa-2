@@ -139,7 +139,7 @@ export function filterLabel(filter, refs) {
   const name = (map, id) => (id ? map?.get(id)?.name ?? null : null);
   const parts = [];
   if (filter.object) parts.push(filter.object === 'none' ? 'Без объекта' : shortName(name(refs?.objectById, filter.object) ?? '') || null);
-  if (filter.party) parts.push(filter.party === 'none' ? 'Без „кто“' : partyLabel(name(refs?.partyById, filter.party) ?? '') || null);
+  if (filter.party) parts.push(filter.party === 'none' ? 'Не указано, кому' : partyLabel(name(refs?.partyById, filter.party) ?? '') || null);
   if (filter.category) parts.push(name(refs?.categoryById, filter.category));
   if (filter.purpose) parts.push(name(refs?.purposeById, filter.purpose));
   if (filter.tag) parts.push(filter.tag === 'none' ? 'Без метки' : name(refs?.tagById, filter.tag));
@@ -166,7 +166,7 @@ export const FIELD_NAMES = Object.freeze({
   to_amount: 'Получено',
   to_currency: 'Валюта зачисления',
   category_id: 'Категория',
-  party_id: 'Кто',
+  party_id: 'Кому и от кого',
   object_id: 'Объект',
   purpose_id: 'За что',
   tag_ids: 'Метки',
@@ -262,7 +262,7 @@ function changesText(before, after, refs, lostNames) {
 
 // One line of «История» for an audit row of a record: «07.12.2026 14:05 · Записана»,
 // «… · Изменена: Сумма 120 000 → 125 000 сом; Заметка — → «М300»», «… · Удалена · Дубль»,
-// «… · Возвращена», «… · Объединение: Кто «Бетон М-300» → «Бетон»», «… · Правка отменена».
+// «… · Возвращена», «… · Объединение: Кому и от кого «Бетон М-300» → «Бетон»», «… · Правка отменена».
 // lostNames: id → name of rows that are gone from the directories (merged away).
 export function historyText(audit, refs, lostNames = new Map()) {
   const stamp = formatStamp(audit.at ?? audit.created_at);

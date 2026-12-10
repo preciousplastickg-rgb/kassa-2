@@ -23,16 +23,20 @@ const OBJECT_RULES = [
   { value: 'hidden', label: 'Нет' },
 ];
 const OBJECT_SUB = { required: 'объект обязателен', hidden: 'без объекта' };
+// The «кто» rule by the direction of the category (SPEC §6.2): «Кому» of an expense,
+// «От кого» of an income.
+const partyRuleLabel = (kind) => (kind === 'in' ? 'Нужно «От кого»' : 'Нужно «Кому»');
+const partyRuleSub = (kind) => (kind === 'in' ? 'нужно\u00a0«от\u00a0кого»' : 'нужно\u00a0«кому»');
 
 const isService = (row) => SERVICE_CATEGORY_CODES.includes(row.code);
 const kindOf = (params) => (params.get('kind') === 'in' ? 'in' : 'out');
 
-// «Чип: Товары · объект обязателен · кто обязателен» — only the parts that apply.
+// «Чип: Товары · объект обязателен · нужно «кому»» — only the parts that apply.
 function categorySub(row) {
   return [
     row.short && row.short !== row.name && `Чип: ${row.short}`,
     OBJECT_SUB[row.object_rule],
-    row.party_required && 'кто обязателен',
+    row.party_required && partyRuleSub(row.kind),
   ].filter(Boolean).join(' · ');
 }
 
@@ -189,9 +193,9 @@ export function renderCategory({ view, params, isCurrent }) {
       !service && settingRow({ label: 'Подпись чипа', value: row.short || row.name, testid: 'cat-short', onClick: () => attempt(editShort) }),
     ];
     if (locked) {
-      // Both fixed values in one case: «обязателен» / «нет», like «Кто обязателен: нет».
+      // Both fixed values in one case: «обязателен» / «нет», like «Нужно «Кому»: нет».
       settings.push(settingRow({ label: 'Объект', value: OBJECT_RULES.find((rule) => rule.value === row.object_rule)?.label.toLowerCase() ?? '—' }));
-      settings.push(settingRow({ label: 'Кто обязателен', value: row.party_required ? 'да' : 'нет' }));
+      settings.push(settingRow({ label: partyRuleLabel(row.kind), value: row.party_required ? 'да' : 'нет' }));
     } else {
       settings.push(el('li', { class: 'cat-rule' },
         el('span', { class: 'row-label' }, 'Объект'),
@@ -210,7 +214,7 @@ export function renderCategory({ view, params, isCurrent }) {
         'aria-checked': String(Boolean(row.party_required)),
         'data-testid': 'cat-party-required',
         onClick: () => saveRule({ party_required: !row.party_required }),
-      }, el('span', { class: 'row-title' }, 'Кто обязателен'), el('span', { class: 'switch', 'aria-hidden': 'true' }))));
+      }, el('span', { class: 'row-title' }, partyRuleLabel(row.kind)), el('span', { class: 'switch', 'aria-hidden': 'true' }))));
     }
 
     const actions = [];

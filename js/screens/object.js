@@ -1,5 +1,5 @@
 // Object card (SPEC §6.4, stage-3 plan 2.8), all time:
-//   /object?id=…&tab=…               costs, «в т. ч. в долг», «Ещё должны» (FIFO), «Кто получил»,
+//   /object?id=…&tab=…               costs, «в т. ч. в долг», «Ещё должны» (FIFO), «Кому»,
 //                                    «Изменить», «Завершить» / «Вернуть в работу»;
 //   /object?id=…&party=<id|none>&tab=…  one «кто» on the object: its «за что»;
 //   /object?office=1&tab=…           «Офис»: costs and «за что».
@@ -174,7 +174,7 @@ export function renderObject({ view, params, isCurrent }) {
     return show([
       card(null, summary, 'object-summary'),
       result.parties.length > 0
-        ? card('Кто получил', result.parties.map((entry) => listRow({
+        ? card('Кому', result.parties.map((entry) => listRow({
           testid: 'object-party',
           id: entry.id,
           title: entry.name,

@@ -319,7 +319,7 @@ function legacySheet(XLSX, ctx) {
     ];
   });
   const columns = [
-    'Дата', ...currencies.map((code) => `Приход ${symbolOf(code)}`), 'От кого', 'Кошелёк', 'Кто', 'Объект', 'На что', 'Кол-во',
+    'Дата', ...currencies.map((code) => `Приход ${symbolOf(code)}`), 'От кого', 'Кошелёк', 'Кому', 'Объект', 'На что', 'Кол-во',
     ...currencies.map((code) => `Расход ${symbolOf(code)}`), 'Метки', '№',
   ];
   const widths = [11, ...currencies.map(() => 14), 24, 16, 24, 18, 32, 9, ...currencies.map(() => 14), 18, 7];

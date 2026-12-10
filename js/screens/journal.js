@@ -141,7 +141,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
   const searchInput = el('input', {
     class: 'input jr-search-input',
     type: 'search',
-    placeholder: 'Номер, кто, за что, заметка, сумма',
+    placeholder: 'Номер, кому, за что, заметка, сумма',
     autocomplete: 'off',
     enterKeyHint: 'search',
     'aria-label': 'Поиск',
@@ -228,7 +228,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     const refs = refsNow();
     const id = state.filter[field];
     if (!id) return fallback;
-    if (id === 'none') return { object: 'Без объекта', party: 'Без „кто“', tag: 'Без метки', category: 'Без категории' }[field] ?? fallback;
+    if (id === 'none') return { object: 'Без объекта', party: 'Не указано, кому', tag: 'Без метки', category: 'Без категории' }[field] ?? fallback;
     if (field === 'object') return shortName(refs?.objectById.get(id)?.name ?? '') || fallback;
     if (field === 'party') return partyLabel(refs?.partyById.get(id)?.name ?? '') || fallback;
     if (field === 'category') return refs?.categoryById.get(id)?.name ?? fallback;
@@ -246,7 +246,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     chips.replaceChildren(
       periodChip,
       chip('chip-object', nameChipLabel('object', 'Объект'), Boolean(state.filter.object), () => chooseObject()),
-      chip('chip-party', nameChipLabel('party', 'Кто'), Boolean(state.filter.party), () => chooseParty()),
+      chip('chip-party', nameChipLabel('party', 'Кому / от кого'), Boolean(state.filter.party), () => chooseParty()),
       chip('chip-category', nameChipLabel('category', 'Категория'), Boolean(state.filter.category), () => chooseCategory()),
       chip('chip-tag', nameChipLabel('tag', 'Метка'), Boolean(state.filter.tag), () => chooseTag()),
       chip('chip-filters', count ? `Фильтры · ${count}` : 'Фильтры', count > 0, () => openFilters()),
@@ -288,7 +288,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     const items = refs.parties.map((row) => ({
       id: row.id, label: row.name, aliases: row.aliases ?? [], group: row.archived ? 'В архиве' : undefined,
     })).sort(byLabel);
-    const picked = await pick({ title: 'Кто', items, field: 'party', none: 'Без „кто“' });
+    const picked = await pick({ title: 'Кому / от кого', items, field: 'party', none: 'Не указано, кому' });
     if (picked !== undefined) setFilter({ party: picked === 'all' ? undefined : picked });
   }
 

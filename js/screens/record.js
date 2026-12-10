@@ -234,7 +234,8 @@ export function renderRecord({ view, params, isCurrent }) {
     }
     const party = record.party_id ? refs.partyById.get(record.party_id) : null;
     if (party) {
-      facts.push(fact('party', 'Кто', party.name, {
+      const partyTitle = record.kind === 'in' ? 'От кого' : record.kind === 'out' ? 'Кому' : 'Кому и от кого';
+      facts.push(fact('party', partyTitle, party.name, {
         testid: 'record-party', onClick: () => navigate(`/records?party=${party.id}&period=all&tab=${tab}`),
       }));
     }

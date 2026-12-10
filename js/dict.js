@@ -605,7 +605,7 @@ export function mergeConfirmText(fromName, intoName, records) {
 // screen asks first. After the commit the moved records go to js/changes.js.
 // → { into: the updated row, moved: { records: [ids], templates, loans, cars } }
 export async function mergeEntry(table, fromId, intoId) {
-  if (!MERGE_DIRS.includes(table)) throw new LedgerError('Объединять можно только кто, «за что» и метки', { code: 'invalid' });
+  if (!MERGE_DIRS.includes(table)) throw new LedgerError('Объединять можно только «кому и от кого», «за что» и метки', { code: 'invalid' });
   if (!fromId || !intoId) throw notFound();
   let result;
   try {
@@ -632,7 +632,7 @@ export async function mergeEntry(table, fromId, intoId) {
   return result;
 }
 
-// Search in a directory list (Ещё → Кто): name, phone and the names merged into the
+// Search in a directory list (Ещё → Кому и от кого): name, phone and the names merged into the
 // row (aliases). needle: normalizeName of the typed text; empty → every row.
 export function matchesSearch(row, needle) {
   if (!needle) return true;
