@@ -559,25 +559,28 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // A recent combination: who, object, for what, with its category and wallet. A
   // wallet chosen by hand stays (SPEC §6.2), so does the object of the object card's
-  // «+»; tags are not taken. An archived car is not taken either (§6.2 «Архив в форме»):
-  // the «Кто» chip replays the party's last expense even when «Недавние» hide it, so the
-  // «Машина» field asks for a car instead.
+  // «+»; tags are not taken. An archived «за что» or car and a finished object are not
+  // taken either (§6.2 «Архив в форме»): the «Кто» chip replays the party's last expense
+  // even when «Недавние» hide it, so that field stays empty instead (a required object
+  // and a car then ask for one: «Выберите объект» / «Выберите машину»).
   function applyCombo(record) {
     state.category_id = record.category_id;
     state.categoryManual = false;
     state.party_id = record.party_id;
-    state.object_id = state.objectManual ? objectFor(record.category_id, state.objectManual) : record.object_id;
+    state.object_id = state.objectManual ? objectFor(record.category_id, state.objectManual)
+      : object(record.object_id)?.status === 'done' ? null : record.object_id;
     state.car_id = wallet(record.car_id)?.archived ? null : record.car_id;
-    state.purpose_id = record.purpose_id;
+    state.purpose_id = purpose(record.purpose_id)?.archived ? null : record.purpose_id;
     if (!state.walletManual && usable(record.wallet_id)) state.wallet_id = record.wallet_id;
     state.categoryOpen = false;
   }
 
-  // «Кто»: their last category, object, for what and wallet; no history — categories open.
-  // No history and a category chosen by hand: it stays, with its car, «за что» and object
-  // (SPEC §6.2, by the user's request: «Авто бартер» → a car → a new «Кто»).
+  // «Кто»: their last expense in a category that is not archived — its category, object,
+  // for what and wallet; none — categories open. None and a category chosen by hand: it
+  // stays, with its car, «за что» and object (SPEC §6.2, by the user's request: «Авто
+  // бартер» → a car → a new «Кто»; «Архив в форме»).
   function applyParty(partyId) {
-    const last = refs.expenses.find((row) => row.party_id === partyId);
+    const last = refs.expenses.find((row) => row.party_id === partyId && !category(row.category_id)?.archived);
     if (last) {
       applyCombo(last);
       return;
