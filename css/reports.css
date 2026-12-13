@@ -1,0 +1,109 @@
+/* «Отчёты» (SPEC §6.5, stage-5 plan §5.7): «Деньги · Долги» of a period. Tokens of
+   css/app.css only, light and dark; every control at least 44 px; names wrap, sums never cut. */
+
+/* Head: «Отчёты» and the text button «Excel» at the right. */
+.rp-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.rp-excel { min-height: var(--tap); min-width: var(--tap); padding: 0 4px 0 12px; margin-right: -4px; color: var(--accent); font-size: 17px; font-weight: 600; }
+.rp-excel:active { opacity: .5; }
+
+/* «‹ Декабрь 2026 ›»: the arrows keep their places, «›» is dimmed at today's month or year. */
+.rp-period { display: grid; grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap); align-items: center; margin: -10px -6px 0; }
+.rp-period-step { color: var(--accent); }
+.rp-period-step:disabled { color: var(--ink-3); opacity: 1; }
+.rp-period-step.rp-hidden { visibility: hidden; }
+.rp-period-icon { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.rp-period-prev .rp-period-icon { transform: rotate(180deg); }
+.rp-period-label { min-height: var(--tap); display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 6px; font-size: 17px; font-weight: 600; color: var(--ink); text-align: center; }
+.rp-period-text { overflow-wrap: anywhere; }
+.rp-period-more { flex: none; width: 13px; height: 13px; fill: none; stroke: var(--ink-3); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; transform: rotate(90deg); }
+.rp-period-label:active { opacity: .5; }
+
+.rp-body { display: flex; flex-direction: column; gap: 22px; }
+.rp-empty { padding: 0 4px; }
+.rp-missing { margin-top: -12px; padding: 0 16px; color: var(--ink-2); font-size: 13px; }
+
+/* «Деньги · Долги» at the bottom above the menu, on the side away from «+» (it covers
+   16–72 px above the menu). Sticky in #view: on a long report it floats 20 px above the
+   menu; at the end (and on a short report, pushed down by margin-top: auto) it ends the
+   screen, so the last row is never under it. #view drops its 88 px bottom padding here:
+   WebKit and Chromium place a sticky box inside the padding, and the switcher with its
+   20 px margin already keeps the last row clear of «+». */
+body:not(.focused) #view:has(> .rp-switch) { padding-bottom: 0; }
+.rp-switch {
+  position: sticky;
+  bottom: 20px;
+  z-index: 2;
+  flex: none;
+  align-self: flex-start;
+  width: min(240px, calc(100% - 68px));
+  margin-top: auto;
+  margin-bottom: 20px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / .16);
+}
+.plus-left .rp-switch { align-self: flex-end; }
+.rp-switch .segment { min-height: var(--tap); }
+
+/* «Деньги»: a block of lines. Columns layout — label, one column per currency, «≈ сом»;
+   stacked — label and «≈ сом» on the first line, the currencies under it. */
+.rp-money { display: flex; flex-direction: column; }
+.rp-table { background: var(--surface); border-radius: var(--radius); padding: 0 16px; }
+.rp-line { display: grid; align-items: baseline; column-gap: 10px; min-height: 48px; padding: 12px 0; color: var(--ink); text-align: left; width: 100%; font-variant-numeric: tabular-nums; }
+.rp-table > .rp-line + .rp-line { border-top: .5px solid var(--line); }
+.rp-label { min-width: 0; overflow-wrap: anywhere; }
+.rp-cell { white-space: nowrap; text-align: right; }
+.rp-chevron { width: 8px; }
+.rp-link .rp-chevron { align-self: center; justify-self: end; width: 8px; height: 8px; border-top: 2px solid var(--ink-3); border-right: 2px solid var(--ink-3); transform: rotate(45deg); margin-right: 2px; }
+a.rp-link:active, button.rp-link:active { background: var(--accent-soft); box-shadow: -16px 0 0 var(--accent-soft), 16px 0 0 var(--accent-soft); }
+
+.rp-columns .rp-line { grid-template-columns: minmax(0, 1fr) var(--rp-cols, repeat(var(--rp-count), max-content)) 12px; }
+.rp-columns.rp-measuring .rp-line { grid-template-columns: minmax(0, 1fr) repeat(var(--rp-count), max-content) 12px; }
+.rp-colhead { min-height: 0; padding: 10px 0 4px; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.rp-table > .rp-colhead + .rp-line { border-top: 0; }
+.rp-columns .rp-kgs { color: var(--ink-2); }
+
+.rp-section { font-weight: 600; }
+.rp-section .rp-kgs, .rp-section .rp-cell { font-weight: 600; }
+.rp-nested .rp-label { padding-left: 10px; }
+.rp-line[data-key="start"], .rp-line[data-key="end"] { font-weight: 600; }
+.rp-line.rp-note { color: var(--ink-2); font-size: 15px; }
+.rp-columns .rp-note .rp-label { grid-column: 1 / -1; }
+
+.rp-stacked .rp-line { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+.rp-top { display: grid; grid-template-columns: minmax(0, 1fr) auto 12px; align-items: baseline; column-gap: 10px; }
+.rp-top .rp-kgs { text-align: right; overflow-wrap: anywhere; }
+.rp-amounts { color: var(--ink-2); font-size: 13px; line-height: 1.35; padding-right: 22px; }
+.rp-amount { white-space: nowrap; }
+.rp-nested .rp-amounts { padding-left: 10px; }
+
+/* «Справочно» */
+.rp-refs-rows { padding: 0 16px; }
+.rp-refs .rp-line { display: block; }
+.rp-refs-rows > .rp-line + .rp-line { border-top: .5px solid var(--line); }
+
+/* «Из чего сложилось» */
+.rp-breakdown { display: flex; flex-direction: column; gap: 12px; }
+.rp-breakdown-sub, .rp-breakdown-note { color: var(--ink-2); font-size: 14px; }
+.rp-breakdown-row .row-title { font-variant-numeric: tabular-nums; }
+.rp-breakdown-total { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; padding: 0 16px; }
+.rp-breakdown-sum { text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* «Долги» */
+.rp-debts-totals { display: flex; flex-direction: column; align-items: flex-start; padding: 0 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rp-total-part { white-space: nowrap; }
+/* A total that opens its section: plain text in the accent, a 44 px tap zone. */
+.rp-total-link {
+  min-height: 44px; padding: 0; border: 0; background: none; font: inherit; color: var(--accent-text);
+  text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.rp-debt .rp-debt-main { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
+.rp-debt-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.rp-debt-title { min-width: 0; overflow-wrap: anywhere; }
+.rp-debt-amount { flex: none; max-width: 60%; text-align: right; font-weight: 600; font-size: 17px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.rp-debt-amount.rp-long { font-size: 15px; }
+.rp-debt-amount.rp-owed { color: var(--accent-text); }
+.rp-debt-sub { font-variant-numeric: tabular-nums; }
+.rp-debt-terms { color: var(--ink-2); }
+/* ≈ сом of a row in another currency, right under its amount. */
+.rp-debt-kgs { align-self: flex-end; text-align: right; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.rp-open { font-variant-numeric: tabular-nums; }
+.rp-open.rp-overdue { color: var(--danger); }

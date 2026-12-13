@@ -3,7 +3,7 @@
 // a swipe on this screen goes back.
 import { onRecordsChanged } from '../changes.js';
 import { formatStamp } from '../describe.js';
-import { restoreRecord } from '../ledger.js';
+import { restoreChecked, warningToast } from '../record-actions.js';
 import { navigate } from '../nav.js';
 import { getRecords, getRefs } from '../store.js';
 import { el } from '../ui/dom.js';
@@ -20,8 +20,8 @@ export function renderDeleted({ view, isCurrent }) {
   async function restore(record, button) {
     button.disabled = true;
     try {
-      const back = await restoreRecord(record.id);
-      toast(`Возвращено: № ${back.number}`);
+      const { record: back, warnings } = await restoreChecked(record.id);
+      toast(warningToast(`Возвращено: № ${back.number}`, warnings));
     } catch (error) {
       button.disabled = false;
       showError(error);

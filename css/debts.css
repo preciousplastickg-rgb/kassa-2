@@ -1,0 +1,59 @@
+/* Stage-5 cards (party, wallet, person, loan), «Займы», the loan sheet and «Сверить
+   остаток» (SPEC §6.4, §6.5; stage-5 plan §5.4–§5.5). Tokens of css/app.css only, light and
+   dark; every control at least 44 px; long names wrap, amounts never cut — a long one gets
+   a smaller font, several currencies wrap between amounts. */
+
+.debt-title { min-width: 0; text-align: center; overflow-wrap: anywhere; }
+.debt-sub[hidden] { display: none; }
+.debt-sub { text-align: center; margin-top: -8px; color: var(--ink-2); font-size: 13px; }
+.debt-body { display: flex; flex-direction: column; gap: 14px; }
+.debt-body:empty { display: none; }
+
+/* A fact: the label (and a small line under it) on the left, the value on the right. */
+.debt-fact { min-height: 52px; }
+.debt-fact-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.debt-fact .debt-fact-label { font-weight: 400; color: var(--ink-2); }
+/* «Сверить остаток»: the short labels («По записям», «Факт», «Разница») stay on one line; the value wraps. */
+.reconcile-row .debt-fact-label { white-space: nowrap; min-width: auto; }
+.debt-fact-sub { overflow-wrap: anywhere; }
+.debt-fact-value {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 62%;
+  text-align: right;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
+}
+.debt-fact-value.debt-danger, .debt-danger .debt-amount { color: var(--danger); }
+.debt-fact-value.debt-empty, .debt-empty { color: var(--ink-3); font-weight: 400; }
+.debt-amount { white-space: nowrap; }
+.debt-amounts.debt-long, .debt-amount.debt-long, .debt-long .debt-amount { font-size: 14px; }
+.debt-text { font-weight: 400; white-space: normal; overflow-wrap: anywhere; }
+.debt-fact-sub .debt-danger, .debt-fact .row-sub.debt-danger { color: var(--danger); font-weight: 600; }
+
+/* An action under its number: a link to the form (accent) or a button; 52 px tall. */
+.debt-card { padding-top: 0; padding-bottom: 0; }
+.debt-card .card-head { padding-top: 10px; }
+.debt-action { display: flex; align-items: center; color: var(--accent); font-weight: 600; }
+.debt-action.danger { color: var(--danger); }
+.debt-action:active { opacity: .6; }
+.debt-note { padding: 0 4px; }
+
+/* «Займы» */
+.loans-row .row-main { flex: 1 1 auto; }
+.loans-amounts { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* The loan sheet */
+.loan-sheet { display: flex; flex-direction: column; gap: 14px; }
+.loan-sheet .chip-group-label { text-transform: none; letter-spacing: 0; }
+.loan-fact[aria-disabled="true"] .entry-fact-value { color: var(--ink-2); }
+.loan-sheet .chip[aria-disabled="true"] { color: var(--ink-3); }
+.loan-sum-note { margin: 0; }
+.loan-save { width: 100%; }
+
+/* «Сверить остаток» */
+.reconcile-body { gap: 12px; }
+.reconcile-sign-row { padding: 6px 0 10px; }
+.reconcile-signs .chip { min-height: var(--tap); }
+.reconcile-add { align-self: flex-start; min-height: var(--tap); color: var(--accent); font-weight: 600; }

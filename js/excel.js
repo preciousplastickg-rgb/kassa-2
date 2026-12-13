@@ -1,22 +1,31 @@
-// «Excel для бухгалтера» (SPEC §9.2, stage 3): sheets «Записи», «Объекты», «Остатки»,
-// «Как раньше». Sums of records come from pivot over flatten (invariant 9), balances
-// from debts.js. buildWorkbook and workbookBytes are pure given the SheetJS object
-// (node tests load vendor/xlsx.full.min.js in a vm); exportExcel reads the store.
+// «Excel для бухгалтера» (SPEC §9.2, stage 3; stage 5 adds «Кому и от кого» and «Долги»):
+// sheets «Записи», «Объекты», «Кому и от кого», «Долги», «Остатки», «Как раньше». Sums of
+// records come from pivot over flatten (invariant 9), balances and debts from debts.js and
+// report-views.js (invariant 3). buildWorkbook and workbookBytes are pure given the SheetJS
+// object (node tests load vendor/xlsx.full.min.js in a vm); exportExcel reads the store.
 import { getSettings, nowIso } from './db.js';
 import { openingCategoryIds, owedByObject, sumFlows, splitKey, walletFlows } from './debts.js';
+import { termsText } from './describe.js';
 import { CURRENCIES, currencyInfo, formatDate, monthOf, todayIso } from './money.js';
 import { isPeriod, matchRow, periodFile, periodRange, pivot } from './pivot.js';
+import { debtsView } from './report-views.js';
 import { getView } from './store.js';
 
-export const SHEETS = ['Записи', 'Объекты', 'Остатки', 'Как раньше'];
+export const SHEETS = ['Записи', 'Объекты', 'Кому и от кого', 'Долги', 'Остатки', 'Как раньше'];
 export const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 const TITLES = {
   'Записи': 'Записи',
   'Объекты': 'Затраты по объектам',
+  'Кому и от кого': 'Кому и от кого: взяли, оплатили, должны',
+  'Долги': 'Долги за период',
   'Остатки': 'Остатки кошельков',
   'Как раньше': 'Приход и расход (как раньше)',
 };
+// Rows frozen at the top of a sheet: the head and the column names (row 7); «Долги» has a
+// row of names per section, so only its head (rows 1–5) is frozen.
+const FROZEN_ROWS = { 'Долги': 5 };
+const NO_PARTY = 'Не указано';
 
 let loading = null;
 
@@ -243,6 +252,165 @@ function objectsSheet(XLSX, ctx) {
   return sheet(XLSX, { head: head('Объекты'), columns, data, widths });
 }
 
+// «Кому и от кого» ----------------------------------------------------------------------
+
+const PARTY_COLUMNS = ['Кому / от кого', 'Взяли, сом', 'Оплатили, сом', 'Валюта долга', 'Должны на конец', 'Должны на конец, сом', 'Объекты'];
+const PARTY_WIDTHS = [32, 15, 15, 10, 16, 18, 32];
+// Columns with SUBTOTAL in row 6: B, C and F.
+const PARTY_TOTALS = [1, 2, 5];
+
+// One row per «кто» with costs, payments or a debt (SPEC §9.2 «Листы этапа 5»): «Взяли» and
+// «Оплатили» are pivots of the filtered rows (cost_kgs, paid_kgs), so with the last row
+// «Не указано» (rows without кто) their sums are those of «Записи» (example I). The debts
+// are the pairs of the «Долги» sheet at the period end, without the screen's filters; a
+// debt in a second currency is one more row of the same «кто» (Взяли / Оплатили on the
+// first only). «Кто» with only incomes are not listed (stage-5 Q7).
+function partiesSheet(XLSX, ctx) {
+  const { rows, refs, head, filterText } = ctx;
+  const debts = ctx.debts();
+  const cost = pivot(rows, { rows: 'party', cols: 'object', measure: 'cost_kgs' });
+  const paid = pivot(rows, { rows: 'party', cols: 'object', measure: 'paid_kgs' });
+  const pairs = new Map(); // party id | null → [supplier row of debtsView] in currency order
+  for (const pair of debts.suppliers) {
+    if (pair.end === 0) continue;
+    const list = pairs.get(pair.party_id ?? null) ?? [];
+    list.push(pair);
+    pairs.set(pair.party_id ?? null, list);
+  }
+  for (const list of pairs.values()) list.sort((a, b) => currencyOrder(a.currency) - currencyOrder(b.currency));
+
+  const name = (id) => (id === null ? NO_PARTY : refs.partyById.get(id)?.name ?? '—');
+  // The objects where the costs or the payments of this «кто» went (cells ≠ 0).
+  const objectNames = (id) => {
+    const ids = new Set();
+    for (const table of [cost, paid]) {
+      for (const [objectId, total] of table.byRow.get(id)?.byCol ?? []) if (objectId !== null && total) ids.add(objectId);
+    }
+    const names = [...ids].map((objectId) => refs.objectById.get(objectId)?.name ?? '—').sort((a, b) => a.localeCompare(b, 'ru'));
+    return textCell([...new Set(names)].join('; '));
+  };
+  const ids = new Set([...cost.byRow.keys(), ...paid.byRow.keys(), ...pairs.keys()]);
+  const listed = [...ids].filter((id) => (cost.byRow.get(id)?.total ?? 0) !== 0 || (paid.byRow.get(id)?.total ?? 0) !== 0 || pairs.has(id));
+  const named = listed.filter((id) => id !== null).sort((a, b) => name(a).localeCompare(name(b), 'ru') || String(a).localeCompare(String(b)));
+  if (listed.includes(null)) named.push(null);
+
+  const data = [];
+  for (const id of named) {
+    const debtRows = pairs.get(id) ?? [];
+    const first = [textCell(name(id)), money(cost.byRow.get(id)?.total ?? 0), money(paid.byRow.get(id)?.total ?? 0)];
+    const debtCells = (pair) => (pair ? [pair.currency, money(pair.end), pair.end_kgs === null ? null : money(pair.end_kgs)] : [null, null, null]);
+    data.push([...first, ...debtCells(debtRows[0]), objectNames(id)]);
+    for (const pair of debtRows.slice(1)) data.push([textCell(name(id)), null, null, ...debtCells(pair), null]);
+  }
+  const totals = {
+    1: cost.total,
+    2: paid.total,
+    5: debts.suppliers.reduce((sum, pair) => sum + (pair.end !== 0 && pair.end_kgs !== null ? pair.end_kgs : 0), 0),
+  };
+  const row6 = [];
+  for (const column of PARTY_TOTALS) {
+    const letter = XLSX.utils.encode_col(column);
+    row6[column] = data.length
+      ? { t: 'n', f: `SUBTOTAL(9,${letter}8:${letter}${7 + data.length})`, v: totals[column] / 100, z: MONEY }
+      : { t: 'n', v: 0, z: MONEY };
+  }
+  const filterLine = `Фильтры: ${filterText || 'нет'} · Долги — без фильтров`;
+  return sheet(XLSX, { head: head('Кому и от кого', filterLine), row6, columns: PARTY_COLUMNS, data, widths: PARTY_WIDTHS });
+}
+
+// «Долги» --------------------------------------------------------------------------------
+
+// «50 000,00» (two decimals, thousands by a space) for text cells such as «Открытые по датам».
+function amountText(minor) {
+  const sign = minor < 0 ? '-' : '';
+  const digits = String(Math.abs(minor)).padStart(3, '0');
+  const whole = digits.slice(0, -2).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  return `${sign}${whole},${digits.slice(-2)}`;
+}
+
+const SUPPLIER_COLUMNS = ['Кому', 'Валюта', 'На начало', 'Взято', 'Оплачено', 'На конец', 'На конец, сом', 'Открытые по датам', 'Срок'];
+const LOAN_COLUMNS = [
+  'От кого', 'Валюта', 'Условия', 'На начало', 'Получено', 'Возвращено', 'На конец', 'Набежало процентов', 'Уплачено процентов', 'К оплате процентов',
+];
+const BOSS_COLUMNS = ['Валюта', 'На начало', 'На конец', 'Как'];
+const PEOPLE_COLUMNS = ['Кто', 'Валюта', 'Потрачено своих'];
+const OWED_COLUMNS = ['Кто', 'Что', 'Валюта', 'Сколько'];
+const DEBT_WIDTHS = [30, 10, 28, 15, 15, 15, 15, 40, 15, 15];
+const BOSS_OWES = 'Шеф должен';
+const WE_OWE_BOSS = 'Должны шефу';
+
+// SPEC §9.2 «Долги» (stage-5 plan §5.8): the period's debts, sections one under another,
+// each with its own row of column names; no autofilter; the head (rows 1–5) frozen.
+// Numbers are report-views.debtsView of the period — the same as «Отчёты → Долги»: «на
+// конец» of a period that has not ended is today's (D16). Amounts in their currency;
+// «На конец, сом» by the rate on the period end.
+function debtsSheet(XLSX, ctx) {
+  const { refs, head, today } = ctx;
+  const debts = ctx.debts();
+  const party = (id) => (id ? refs.partyById.get(id)?.name ?? '—' : NO_PARTY);
+  const wallet = (id) => refs.walletById.get(id)?.name ?? '—';
+  const moneyOrNull = (minor) => (Number.isSafeInteger(minor) ? money(minor) : null);
+  const data = [[]]; // row 6 stays empty, as the SUBTOTAL row of the other sheets
+  const section = (title, columns, rows) => {
+    if (data.length > 1) data.push([]);
+    data.push([title]);
+    data.push(columns);
+    if (rows.length) data.push(...rows);
+    else data.push(['Нет']);
+  };
+
+  section('Поставщики', SUPPLIER_COLUMNS, debts.suppliers.map((pair) => [
+    textCell(party(pair.party_id)),
+    pair.currency,
+    money(pair.start),
+    money(pair.taken),
+    money(pair.paid),
+    money(pair.end),
+    moneyOrNull(pair.end_kgs),
+    textCell(pair.open.map((item) => `${formatDate(item.date)} — ${amountText(item.left)}`).join('; ')),
+    pair.next_due ? excelDate(pair.next_due) : null,
+  ]));
+
+  section('Займы', LOAN_COLUMNS, debts.loans.map((loan) => [
+    textCell(party(loan.party_id)),
+    loan.currency,
+    textCell(termsText(refs.loanById.get(loan.loan_id))),
+    money(loan.start),
+    money(loan.received),
+    money(loan.returned),
+    money(loan.end),
+    moneyOrNull(loan.accrued),
+    money(loan.interest_paid),
+    moneyOrNull(loan.interest_due), // null: «сумма сверху» not set yet
+  ]));
+
+  // «Как» by the end (by the start when the end is 0); both amounts in that direction, so
+  // «Должны шефу» reads 5 000 and 3 000, not −5 000 and −3 000.
+  section('Шеф', BOSS_COLUMNS, debts.boss.map((row) => {
+    const owe = (row.end || row.start) < 0;
+    const sign = owe ? -1 : 1;
+    return [row.currency, money(sign * row.start), money(sign * row.end), owe ? WE_OWE_BOSS : BOSS_OWES];
+  }));
+
+  section('Люди с минусом', PEOPLE_COLUMNS, debts.people.map((row) => [textCell(wallet(row.wallet_id)), row.currency, money(-row.end)]));
+
+  const owed = [];
+  for (const row of debts.owedToUs) {
+    if (row.type === 'advance') owed.push([textCell(party(row.party_id)), 'аванс', row.currency, money(row.amount)]);
+    else if (row.type === 'loan-over') {
+      if (row.amount > 0) owed.push([textCell(party(row.party_id)), 'переплата займа', row.currency, money(row.amount)]);
+      if (row.interest_over > 0) owed.push([textCell(party(row.party_id)), 'переплата процентов', row.currency, money(row.interest_over)]);
+    } else if (row.type === 'boss') owed.push([textCell(wallet(row.wallet_id)), BOSS_OWES, row.currency, money(row.amount)]);
+  }
+  section('Нам должны', OWED_COLUMNS, owed);
+
+  const open = ctx.range.to === null || ctx.range.to >= today;
+  const filterLine = `Фильтры к долгам не применяются${open ? ' · «На конец» — на сегодня' : ''}`;
+  const ws = XLSX.utils.aoa_to_sheet([...head('Долги', filterLine), ...data], { dense: true });
+  ws['!cols'] = DEBT_WIDTHS.map((wch) => ({ wch }));
+  return ws;
+}
+
 // «Остатки» -----------------------------------------------------------------------------
 
 const FLOW_COLUMNS = ['Кошелёк', 'Валюта', 'На начало', 'Начальные', 'Приход', 'Расход', 'Переводы', 'На конец'];
@@ -349,32 +517,46 @@ export function buildWorkbook(XLSX, data) {
     [`Выгружено: ${formatDate(exported.date)} ${exported.time}`],
   ];
   const picked = rows.filter((row) => matchRow(row, spec)).sort(byDateNumber);
-  const ctx = { rows: picked, allRows: rows, records, refs, allocation, head, range, today, ownedFilter: baseFilter };
+  // «Долги» of the period (report-views.debtsView), shared by «Кому и от кого» and «Долги».
+  let debts = null;
+  const debtsOf = () => {
+    debts ??= debtsView({ refs, live: records.filter((record) => !record.deleted_at), allocation }, { from: range.from, to: range.to, today });
+    return debts;
+  };
+  const ctx = {
+    rows: picked, allRows: rows, records, refs, allocation, head, range, today, ownedFilter: baseFilter, filterText, debts: debtsOf,
+  };
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, recordsSheet(XLSX, ctx), 'Записи');
   XLSX.utils.book_append_sheet(workbook, objectsSheet(XLSX, ctx), 'Объекты');
+  XLSX.utils.book_append_sheet(workbook, partiesSheet(XLSX, ctx), 'Кому и от кого');
+  XLSX.utils.book_append_sheet(workbook, debtsSheet(XLSX, ctx), 'Долги');
   XLSX.utils.book_append_sheet(workbook, balancesSheet(XLSX, ctx), 'Остатки');
   XLSX.utils.book_append_sheet(workbook, legacySheet(XLSX, ctx), 'Как раньше');
   return workbook;
 }
 
 const PLAIN_VIEW = '<sheetView workbookViewId="0"/>';
-const FROZEN_VIEW = '<sheetView workbookViewId="0"><pane ySplit="7" topLeftCell="A8" activePane="bottomLeft" state="frozen"/></sheetView>';
+const frozenView = (rows) => `<sheetView workbookViewId="0"><pane ySplit="${rows}" topLeftCell="A${rows + 1}" activePane="bottomLeft" state="frozen"/></sheetView>`;
 
 // The file: SheetJS CE does not write frozen panes, so the sheet XML gets one under
-// row 7 (the column names) before the zip is written again. Compressed both times: the
-// file of 50 000 records is 2.5 times smaller and written faster. → Uint8Array
+// row 7 (the column names; «Долги»: under its head, row 5) before the zip is written
+// again. SheetJS writes sheet N of SheetNames as xl/worksheets/sheet{N + 1}.xml.
+// Compressed both times: the file of 50 000 records is 2.5 times smaller and written
+// faster. → Uint8Array
 export function workbookBytes(XLSX, workbook) {
   const written = XLSX.write(workbook, { type: 'array', bookType: 'xlsx', compression: true });
   const zip = XLSX.CFB.read(new Uint8Array(written), { type: 'array' });
   zip.FullPaths.forEach((path, index) => {
-    if (!/xl\/worksheets\/sheet\d+\.xml$/.test(path)) return;
+    const match = /xl\/worksheets\/sheet(\d+)\.xml$/.exec(path);
+    if (!match) return;
     const entry = zip.FileIndex[index];
     const bytes = ArrayBuffer.isView(entry.content) ? entry.content : Uint8Array.from(entry.content);
     const xml = new TextDecoder().decode(bytes);
     if (!xml.includes(PLAIN_VIEW)) throw new Error(`Excel: нет sheetView в ${path}`);
-    const content = new TextEncoder().encode(xml.replace(PLAIN_VIEW, FROZEN_VIEW));
+    const frozen = FROZEN_ROWS[workbook.SheetNames[Number(match[1]) - 1]] ?? 7;
+    const content = new TextEncoder().encode(xml.replace(PLAIN_VIEW, frozenView(frozen)));
     entry.content = content;
     entry.size = content.length;
   });

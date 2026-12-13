@@ -13,6 +13,8 @@ import { DATA_REPLACED } from './app-events.js';
 import { onRecordsChanged } from './changes.js';
 import { db } from './db.js';
 import { allocatePayments, balances, openingCategoryIds } from './debts.js';
+import { todayIso } from './money.js';
+import { debtBase, debtOverview } from './overview.js';
 import { flatten } from './pivot.js';
 import { makeRefs } from './refs.js';
 
@@ -128,13 +130,27 @@ export async function getRefs() {
 }
 
 function freshMemo(at, list) {
-  return { gen: at, records: list, live: null, balances: null, allocation: null, rows: null };
+  return { gen: at, records: list, live: null, balances: null, allocation: null, rows: null, debtKey: null, debtBase: null };
 }
 
-// → { records, live, refs, balances, generation, allocation?, rows? } — live (not deleted),
-// balances (debts.balances of live) memoized per generation; allocation and rows (flatten of
-// live with the refs of the moment) only with rows: true, memoized per generation too.
-export async function getView({ rows = false } = {}) {
+// Loans change accrued interest without any record change (addLoan / updateLoan / deleteLoan
+// send no recordsChanged): the debt memo follows this stamp of every loan row.
+// The terms too: two writes of one loan in the same millisecond keep updated_at.
+const STAMP_FIELDS = ['id', 'updated_at', 'deleted_at', 'party_id', 'currency', 'interest', 'rate_bp', 'accrual', 'fixed_amount', 'start_date', 'due_date'];
+function loansStamp(refs) {
+  let stamp = '';
+  for (const loan of refs.loanById.values()) stamp += `${STAMP_FIELDS.map((field) => loan[field] ?? '').join(':')};`;
+  return stamp;
+}
+
+// → { records, live, refs, balances, generation, allocation?, rows?, debts? } — live (not
+// deleted), balances (debts.balances of live) memoized per generation; allocation and rows
+// (flatten of live with the refs of the moment) only with rows: true, memoized per generation
+// too. debts: true (stage 5) adds allocation (without flatten: the home must not pay for the
+// rows) and debts = overview.debtOverview on `today`; its record-derived part (supplier and
+// loan states) is memoized per (generation, today, loans stamp), the rows and totals are
+// assembled per call (a new rate or a renamed party shows at once).
+export async function getView({ rows = false, debts = false, today = todayIso() } = {}) {
   const list = await getRecords();
   const at = gen;
   const refs = await getRefs();
@@ -145,11 +161,21 @@ export async function getView({ rows = false } = {}) {
   target.live ??= withOpenings(list.filter(isLive), list.openingIds);
   target.balances ??= balances(target.live, { openingIds: openingCategoryIds(refs) });
   const view = { records: list, live: target.live, refs, balances: target.balances, generation: at };
-  if (rows) {
+  if (rows || debts) {
     target.allocation ??= allocatePayments(target.live);
-    target.rows ??= flatten(target.live, refs, { allocation: target.allocation });
     view.allocation = target.allocation;
+  }
+  if (rows) {
+    target.rows ??= flatten(target.live, refs, { allocation: target.allocation });
     view.rows = target.rows;
+  }
+  if (debts) {
+    const key = `${today}|${loansStamp(refs)}`;
+    if (target.debtKey !== key) {
+      target.debtBase = debtBase(view, { today });
+      target.debtKey = key;
+    }
+    view.debts = debtOverview(view, { today, base: target.debtBase });
   }
   return view;
 }

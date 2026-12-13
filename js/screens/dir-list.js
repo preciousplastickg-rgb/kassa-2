@@ -15,7 +15,9 @@ import {
 import { LedgerError, addOpenings } from '../ledger.js';
 import { CURRENCIES, currencyInfo, formatDate, formatMoney, todayIso } from '../money.js';
 import { normalizeName } from '../names.js';
-import { replaceParams } from '../nav.js';
+import { navigate, replaceParams } from '../nav.js';
+import { mergeWarnings, warningToast } from '../record-actions.js';
+import { entryCardPath } from '../card-links.js';
 import { confirmSheet } from '../ui/confirm.js';
 import { el } from '../ui/dom.js';
 import { formHead } from '../ui/form.js';
@@ -281,17 +283,21 @@ async function mergeFlow(table, row, items) {
   const intoId = await openPicker({ title: 'Объединить с…', items });
   const into = items.find((item) => item.id === intoId);
   if (!into) return;
-  const usage = await whereUsed(table, row.id);
+  // Two кто: the advance the merge makes new or deeper goes into the question and the toast.
+  const [usage, warnings] = await Promise.all([
+    whereUsed(table, row.id),
+    table === 'parties' ? mergeWarnings(row.id, into.id) : [],
+  ]);
   const confirmed = await confirmSheet({
     title: 'Объединить?',
-    message: mergeConfirmText(row.name, into.label, usage.records),
+    message: mergeConfirmText(row.name, into.label, usage.records, warnings.map((warning) => warning.message)),
     confirmLabel: 'Объединить',
     cancelLabel: 'Отмена',
   });
   if (!confirmed) return;
   await mergeEntry(table, row.id, into.id);
   refreshActive();
-  toast(`Объединено: «${row.name}» → «${into.label}»`);
+  toast(warningToast(`Объединено: «${row.name}» → «${into.label}»`, warnings));
 }
 
 // The rows a row can be merged into: active rows of its scope (кто, метки — the whole
@@ -655,7 +661,12 @@ function cardContent(table, data, { sheet, refill }) {
   if (locked) notes.push(el('p', { class: 'entry-note' }, ONLY_RENAME));
   else if (!deletable) notes.push(el('p', { class: 'entry-note', 'data-testid': 'protected-note' }, PROTECTED_NOTE));
 
+  // «Карточка ›» (stage 5, plan §5.4): wallets, people and parties, never a car.
+  const cardPath = entryCardPath(table, row);
   return [
+    cardPath && el('div', { class: 'entry-list' }, el('button', {
+      class: 'list-action entry-action', type: 'button', 'data-testid': 'entry-open-card', onClick: () => { sheet.close(); navigate(cardPath); },
+    }, 'Карточка ›')),
     ...intro,
     facts.length > 0 && el('div', { class: 'entry-list' }, facts),
     el('div', { class: 'entry-list' }, actions),

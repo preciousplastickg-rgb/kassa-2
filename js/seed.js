@@ -8,9 +8,18 @@
 // ids are random (invariant 11). Some records are entered days after their date, as
 // the user does with the paper archive: `number` and `created_at` follow entry order,
 // not dates (invariant 5).
+//
+// Stage 5 (stage-5 plan §7 «Seed»): every debt shape is on the demo — supplier debts
+// with FIFO, advances (one still open), a refund, a dollar debt paid in soms, overdue
+// and future «Отдать до», a credit without «за что», five loans with every kind of
+// terms (two of one lender), «Шеф» both ways, a person who spent their own money and
+// one with money on hand, a «Корректировка» of «Сверить остаток». Records follow the
+// field rules of ledger.checkRecord (§3.1): pay / refund / repay without category,
+// settle and settle_currency, interest_kgs by money.js. The seed bypasses ledger.js,
+// so the stage-5 tests check every seeded record with checkRecord.
 import { defaultDirectories, defaultSettings, newId, replaceAllData } from './db.js';
 import { normalizeName, normalizeParty } from './dict.js';
-import { RATE_ONE, addDays, computeAmountKgs, monthOf, rateFromAmounts, splitKgs, todayIso } from './money.js';
+import { RATE_ONE, addDays, computeAmountKgs, formatMoney, interestKgs, monthOf, rateFromAmounts, todayIso } from './money.js';
 
 const SPAN = 90; // days of history before today
 const RATE_STEP = 14; // a typed rate every two weeks
@@ -189,6 +198,12 @@ export function buildDemo({ today = todayIso() } = {}) {
   const wagon = addCar('wagon', 78, {
     title: 'Пример-Универсал, 2017', plate: '01KG 456 TST', buyer: 'buyer2', objectKey: 'south', apartment: '45', location: 'У покупателя', price: 8000,
   });
+  // A second person (stage 5), after the cars so their positions stay.
+  wallet.supplier = stamp({
+    name: 'Снабженец Пробный', norm: normalizeName('Снабженец Пробный'), kind: 'person', boss: false, currency: 'KGS',
+    position: dirs.wallets.length + 1, archived: false, note: '', car: null,
+  });
+  dirs.wallets.push(wallet.supplier);
 
   // Loans: each with its own terms (SPEC §7.5).
   const loan = {};
@@ -202,6 +217,8 @@ export function buildDemo({ today = todayIso() } = {}) {
   addLoan('finance', 'finance', 12, { interest: 'month', rate_bp: 300, accrual: 'days', due_date: day(12 + 180) });
   addLoan('lender', 'lender', 3, { interest: 'month', rate_bp: 200, accrual: 'months', note: 'Ставка за каждый месяц займа' });
   addLoan('investor', 'investor', 18, { interest: 'fixed', fixed_amount: minor(600000), due_date: day(18 + 120) });
+  // A second open loan of the same lender and currency: the form offers a choice.
+  addLoan('finance2', 'finance', 74, { interest: 'month', rate_bp: 250, accrual: 'days' });
 
   // Record specs ------------------------------------------------------------------
   const specs = [];
@@ -220,8 +237,10 @@ export function buildDemo({ today = todayIso() } = {}) {
     kind: 'in', debt: 'borrow', wallet: to, currency: loan[loanKey].currency, amount, category: cat.in.loan,
     party: dirs.parties.find((row) => row.id === loan[loanKey].party_id), loan: loan[loanKey],
   });
+  // settle and interest are in the loan's currency (settle_currency), whatever the
+  // wallet paid in (SPEC §4.2, stage-5 plan §3.1).
   const repay = (offset, loanKey, from, currency, amount, settle, interest = 0) => onDay(offset, {
-    kind: 'out', debt: 'repay', wallet: from, currency, amount, settle, interest,
+    kind: 'out', debt: 'repay', wallet: from, currency, amount, settle, settle_currency: loan[loanKey].currency, interest,
     party: dirs.parties.find((row) => row.id === loan[loanKey].party_id), loan: loan[loanKey],
   });
   const move = (offset, from, to, currency, amount, toCurrency = currency, toAmount = amount, note = '') => onDay(offset, {
@@ -280,9 +299,12 @@ export function buildDemo({ today = todayIso() } = {}) {
   pay(24, mbank, 'beton', 'KGS', minor(350000));
   pay(70, cash, 'beton', 'KGS', minor(60000));
   credit(77, { amount: minor(30000), category: goods, purpose: purpose(goods, 'Бетон'), party: party.beton, object: object.south, qty: 2000 });
-  // Пример-Песок: the payment was entered first, the debt later from the archive.
+  // Пример-Песок: the payment was entered first, the debt later from the archive; a
+  // later payment ahead of any debt is an advance still open («Нам должны», one
+  // «Проверить» row).
   pay(10, cash, 'sand', 'KGS', minor(40000));
   credit(5, { amount: minor(40000), category: goods, purpose: purpose(goods, 'Песок и щебень'), party: party.sand, object: object.north }, 86);
+  pay(83, cash, 'sand', 'KGS', minor(25000));
   // Пример-Металл: an advance, part of it returned, the rest covered by a debt.
   pay(33, optima, 'metal', 'KGS', minor(50000));
   pay(40, optima, 'metal', 'KGS', minor(20000), minor(20000), 'KGS', 'refund');
@@ -293,8 +315,20 @@ export function buildDemo({ today = todayIso() } = {}) {
     due_date: day(50),
   });
   pay(52, mbank, 'tech', 'KGS', minor(88000), minor(1000), 'USD');
+  // Пример-Техника owes in two currencies again: a dollar debt with «Отдать до» ahead
+  // and a som debt without «за что» (the card falls back to the category name). Their
+  // combinations are new ones, so the form's «Недавние» of the demo stay as they were.
+  credit(79, { amount: minor(50000), category: services, party: party.tech, object: object.north });
+  credit(81, {
+    currency: 'USD', amount: minor(1000), category: services, purpose: purpose(services, 'Вывоз мусора'), party: party.tech, object: object.south,
+    due_date: day(SPAN + 14),
+  });
   // Overdue and unpaid.
   credit(60, { amount: minor(45000), category: goods, purpose: purpose(goods, 'Электрика'), party: party.electro, object: object.north, due_date: day(75) });
+  // The long name with a large open debt and «Отдать до» ahead: the 360 px rows.
+  credit(66, {
+    amount: minor(12500000), category: goods, purpose: purpose(goods, LONG_PURPOSE), party: party.long, object: object.south, due_date: day(SPAN + 25),
+  });
 
   // Loans: received and repaid, principal and interest (SPEC §7.5).
   borrow(8, 'friend', cash, minor(5000));
@@ -304,8 +338,13 @@ export function buildDemo({ today = todayIso() } = {}) {
   repay(42, 'finance', mbank, 'KGS', minor(430000), minor(400000), minor(30000));
   borrow(3, 'lender', optima, minor(2000000));
   repay(64, 'lender', optima, 'KGS', minor(580000), minor(500000), minor(80000));
+  // A som loan repaid from dollars: $1 000 at 87,93 covers 65 930 principal and
+  // 22 000 interest in soms. From «Оптима», like the loan's first repay, so «Вернуть»
+  // of this loan offers a wallet that holds its soms.
+  repay(86, 'lender', optima, 'USD', minor(1000), minor(65930), minor(22000));
   borrow(18, 'investor', optima, minor(12000000));
   repay(80, 'investor', optima, 'KGS', minor(6300000), minor(6000000), minor(300000));
+  borrow(74, 'finance2', mbank, minor(800000));
 
   // «Шеф»: money in, money back, a payment from the boss's own bank (SPEC §7.6).
   move(22, boss, cash, 'USD', minor(5000));
@@ -333,6 +372,11 @@ export function buildDemo({ today = todayIso() } = {}) {
       wallet: wallet.foreman, amount: minor(amount), category, purpose: purpose(category, name), party: party[partyKey], object: object[objectKey], tags,
     });
   }
+  // A second person still holds money: «Вернуть остаток».
+  move(80, cash, wallet.supplier, 'KGS', minor(40000));
+  out(84, {
+    wallet: wallet.supplier, amount: minor(15000), category: goods, purpose: purpose(goods, 'Крепёж'), party: party.tool, object: object.south,
+  });
 
   // Transfers and exchanges, one with a commission, one without som.
   move(9, mbank, cash, 'KGS', minor(100000), 'KGS', minor(99500), 'Снятие наличных');
@@ -437,8 +481,9 @@ export function buildDemo({ today = todayIso() } = {}) {
     }, index % 11 === 5 ? SPAN - 1 : offset);
   }
 
-  // A check of the cash, a duplicate deleted, something for today.
-  out(88, { wallet: cash, amount: minor(1250), category: cat.out.adjustment, note: 'Сверка остатка: в кассе меньше' });
+  // A check of the cash («Сверить остаток»: its note is written once the balance is
+  // known), a duplicate deleted, something for today.
+  out(88, { wallet: cash, amount: minor(1250), category: cat.out.adjustment, reconcile: true });
   out(61, {
     wallet: cash, amount: minor(7000), category: cat.out.hospitality, purpose: purpose(cat.out.hospitality, 'Встречи и обеды'), deleted: 'Дубль',
   });
@@ -512,7 +557,7 @@ export function buildDemo({ today = todayIso() } = {}) {
       settle: spec.settle ?? null,
       settle_currency: spec.settle_currency ?? null,
       interest: repaid ? spec.interest : null,
-      interest_kgs: repaid ? splitKgs(amountKgs, spec.interest, spec.settle + spec.interest) : null,
+      interest_kgs: repaid ? interestKgs({ amountKgs, settle: spec.settle, interest: spec.interest }) : null,
       loan_id: spec.loan?.id ?? null,
       category_id: spec.category?.id ?? null,
       party_id: spec.party?.id ?? null,
@@ -531,6 +576,26 @@ export function buildDemo({ today = todayIso() } = {}) {
       created_at: createdAt,
       updated_at: deletedAt ?? createdAt,
     };
+  });
+
+  // «Сверить остаток» notes the balance by the records at the end of its date and the
+  // fact (stage-5 plan §3.5). Every opening of the demo is on the first day, before
+  // any other record, so the balance is the plain sum of the wallet's effects.
+  const balanceOf = (walletId, currency, date, excludeId) => {
+    let sum = 0;
+    for (const row of records) {
+      if (row.deleted_at || row.id === excludeId || row.date > date || row.debt === 'credit') continue;
+      if (row.wallet_id === walletId && row.currency === currency) sum += row.kind === 'in' ? row.amount : -row.amount;
+      if (row.kind === 'move' && row.to_wallet_id === walletId && row.to_currency === currency) sum += row.to_amount;
+    }
+    return sum;
+  };
+  order.forEach(({ spec }, index) => {
+    if (!spec.reconcile) return;
+    const row = records[index];
+    const before = balanceOf(row.wallet_id, row.currency, row.date, row.id);
+    const fact = before + (row.kind === 'in' ? row.amount : -row.amount);
+    row.note = `Сверка остатка: по записям ${formatMoney(before, row.currency)}, факт ${formatMoney(fact, row.currency)}`;
   });
 
   const settings = defaultSettings({ company: 'Пример Строй', started: true, is_demo: true }, dirAt);

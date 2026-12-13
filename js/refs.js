@@ -9,8 +9,10 @@ export function makeRefs({
   for (const row of categories) if (row.code) categoryByCode[row.kind]?.set(row.code, row);
   const purposeByCode = new Map();
   for (const row of purposes) if (row.code) purposeByCode.set(row.code, row);
+  // Stage 5 (plan §2): `loans` lists the live loans only (a soft-deleted one has deleted_at);
+  // loanById keeps every loan — a deleted record may point at a deleted loan.
   return {
-    wallets, categories, purposes, parties, objects, tags, loans, rates,
+    wallets, categories, purposes, parties, objects, tags, loans: loans.filter((row) => !row.deleted_at), rates,
     walletById: byId(wallets),
     categoryById: byId(categories),
     purposeById: byId(purposes),

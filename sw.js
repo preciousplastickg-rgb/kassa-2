@@ -3,7 +3,7 @@
 // Several apps share the github.io origin (1.7.x, the preview, later 2.0.0), so the
 // cache carries the folder it serves and a worker deletes only its own old caches
 // (SPEC §3, CLAUDE.md invariant 13).
-const VERSION = '0.4.5';
+const VERSION = '0.5.0';
 const FOLDER = new URL(self.registration.scope).pathname.split('/').filter(Boolean).pop() ?? 'root';
 const PREFIX = `kassa2-${FOLDER}-`;
 const CACHE = `${PREFIX}${VERSION}`;
@@ -30,11 +30,15 @@ const PRECACHE = [
   'js/changes.js',
   'js/refs.js',
   'js/debts.js',
+  'js/loans.js',
+  'js/overview.js',
+  'js/report-views.js',
   'js/pivot.js',
   'js/excel.js',
   'js/store.js',
   'js/save.js',
   'js/describe.js',
+  'js/ui/due-sheet.js',
   'js/ui/record-row.js',
   'js/settings-rules.js',
   'js/start.js',
@@ -65,6 +69,15 @@ const PRECACHE = [
   'js/seed.js',
   'js/version.js',
   'js/screens/home.js',
+  'js/screens/wallet.js',
+  'js/screens/person.js',
+  'js/screens/party.js',
+  'js/screens/loan.js',
+  'js/screens/loans.js',
+  'js/screens/reconcile.js',
+  'js/screens/card-parts.js',
+  'js/card-links.js',
+  'js/record-actions.js',
   'js/screens/journal.js',
   'js/screens/record.js',
   'js/screens/deleted.js',
@@ -79,12 +92,17 @@ const PRECACHE = [
   'js/screens/more.js',
   'js/screens/new-record.js',
   'js/form-chips.js',
+  'js/drafts.js',
   'js/screens/objects.js',
   'js/screens/object.js',
   'js/objects-model.js',
   'css/home.css',
+  'css/debts.css',
   'css/objects.css',
+  'css/reports.css',
   'js/screens/reports.js',
+  'js/ui/excel-sheet.js',
+  'js/ui/period-sheet.js',
   'js/ui/chips.js',
   'js/ui/combo.js',
   'js/ui/confirm.js',

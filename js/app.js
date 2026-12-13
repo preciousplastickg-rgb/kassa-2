@@ -26,6 +26,13 @@ import { renderNewRecord } from './screens/new-record.js';
 import { renderObjects } from './screens/objects.js';
 import { renderObject } from './screens/object.js';
 import { renderReports } from './screens/reports.js';
+import { tabOf } from './card-links.js';
+import { renderWallet } from './screens/wallet.js';
+import { renderPerson } from './screens/person.js';
+import { renderParty } from './screens/party.js';
+import { renderLoan } from './screens/loan.js';
+import { renderLoans } from './screens/loans.js';
+import { renderReconcile } from './screens/reconcile.js';
 import { renderRestore } from './screens/restore.js';
 import { renderImport } from './screens/import.js';
 import { applyPlusSide, applyTheme } from './theme.js';
@@ -45,6 +52,12 @@ const ROUTES = {
   '/objects': { render: renderObjects, nav: 'objects' },
   '/object': { render: renderObject, nav: (p) => p.get('tab') ?? 'objects' },
   '/reports': { render: renderReports, nav: 'reports' },
+  '/wallet': { render: renderWallet, nav: (p) => tabOf(p, 'home') },
+  '/person': { render: renderPerson, nav: (p) => tabOf(p, 'home') },
+  '/party': { render: renderParty, nav: (p) => tabOf(p, 'home') },
+  '/loan': { render: renderLoan, nav: (p) => tabOf(p, 'more') },
+  '/loans': { render: renderLoans, nav: 'more' },
+  '/reconcile': { render: renderReconcile, nav: (p) => tabOf(p, 'home') },
   '/more': { render: renderMore, nav: 'more' },
   '/new': { render: renderNewRecord, nav: null, modal: true },
   '/backup': { render: renderBackup, nav: 'more' },

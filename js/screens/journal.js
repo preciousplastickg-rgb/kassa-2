@@ -7,12 +7,14 @@
 // period, filters and search live in the address (js/journal-query.js).
 import { onRecordsChanged } from '../changes.js';
 import { db } from '../db.js';
-import { canEditInForm, dayTitle, filterLabel, partyLabel } from '../describe.js';
-import { SHEETS, exportExcel } from '../excel.js';
+import {
+  canEditInForm, dayTitle, filterLabel, moneyLineLabel, partyLabel,
+} from '../describe.js';
 import {
   currencyLine, dayTotalText, hasFilter, journalList, newestRows, parseQuery, searchRecords, sheetFilterCount, toParams,
 } from '../journal-query.js';
-import { deleteRecord, restoreRecord } from '../ledger.js';
+import { restoreRecord } from '../ledger.js';
+import { deleteChecked, warningToast } from '../record-actions.js';
 import {
   CURRENCIES, currencyInfo, formatMoney, monthName, monthOf, pluralRu, todayIso,
 } from '../money.js';
@@ -24,15 +26,14 @@ import {
 import { getRefs, getView, isWarm } from '../store.js';
 import { openDateSheet } from '../ui/date-sheet.js';
 import { el } from '../ui/dom.js';
+import { openExcelSheet } from '../ui/excel-sheet.js';
 import { formHead } from '../ui/form.js';
 import { icon } from '../ui/icons.js';
 import { openPicker } from '../ui/picker.js';
 import { recordRow } from '../ui/record-row.js';
-import { deliverFile } from '../ui/share.js';
 import { openSheet } from '../ui/sheet.js';
 import { attachSwipeRow, closeSwipeRows } from '../ui/swipe-row.js';
 import { toast } from '../ui/toast.js';
-import { failureText } from './backup.js';
 import { checkLine } from './check.js';
 import { showError } from './dir-list.js';
 
@@ -488,13 +489,14 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
   // ---- list -----------------------------------------------------------------------
 
   async function removeRecord(record) {
+    let warnings;
     try {
-      await deleteRecord(record.id);
+      ({ warnings } = await deleteChecked(record.id));
     } catch (error) {
       showError(error);
       return false;
     }
-    toast('Удалено', { actionLabel: 'Отменить', onAction: () => restoreRecord(record.id).catch(showError) });
+    toast(warningToast('Удалено', warnings), { actionLabel: 'Отменить', onAction: () => restoreRecord(record.id).catch(showError) });
     return true;
   }
 
@@ -553,7 +555,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     }, { root: view, rootMargin: '0px 0px 900px 0px' })
     : { observe() {}, unobserve() {}, disconnect() {} };
 
-  function totalsCard({ dayIn, dayOut, inByCurrency, outByCurrency, debt, count }) {
+  function totalsCard({ dayIn, dayOut, inByCurrency, outByCurrency, debt, count, lineByCurrency }) {
     // Each total opens what it is made of (playbook principle 9): it narrows the journal to
     // those rows, through the same filter as the «Фильтры» sheet. A list opened from a
     // number keeps its filters (D19): there the totals are plain lines.
@@ -566,8 +568,12 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     };
     return el('section', { class: 'card jr-totals', 'data-testid': 'journal-totals' },
       el('ul', { class: 'rows' },
-        line('total-in', 'Приход', currencyLine(inByCurrency.byCol, dayIn.total), dayIn.total !== 0 && state.filter.flow !== 'in' && { flow: 'in' }),
-        line('total-out', 'Расход', currencyLine(outByCurrency.byCol, dayOut.total), dayOut.total !== 0 && state.filter.flow !== 'out' && { flow: 'out' }),
+        // A «Деньги» line's list (stage-5 plan §4.7): one plain line equal to the tapped number.
+        ...(lineByCurrency ? [line('total-line', moneyLineLabel(state.filter.line, refsNow()) || 'Итого', CURRENCIES
+          .filter((currency) => lineByCurrency.has(currency.code))
+          .map((currency) => formatMoney(lineByCurrency.get(currency.code), currency.code, { signed: true })).join(' · ') || formatMoney(0, 'KGS'), null)] : [
+          line('total-in', 'Приход', currencyLine(inByCurrency.byCol, dayIn.total), dayIn.total !== 0 && state.filter.flow !== 'in' && { flow: 'in' }),
+          line('total-out', 'Расход', currencyLine(outByCurrency.byCol, dayOut.total), dayOut.total !== 0 && state.filter.flow !== 'out' && { flow: 'out' })]),
         debt.total > 0 && line('total-debt', 'в долг', formatMoney(debt.total, 'KGS'), !state.filter.debt && { debt: true }),
         el('li', { class: 'row jr-total-foot' },
           el('span', { class: 'jr-total-count', 'data-testid': 'total-count' }, `Записей: ${count}`),
@@ -616,52 +622,10 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
 
   // ---- Excel ----------------------------------------------------------------------
 
+  // The shared «Excel для бухгалтера» window (js/ui/excel-sheet.js, stage-5 plan §5.7).
   function openExcel() {
-    const filterText = data ? filterLabel(state.filter, data.refs) : '';
-    const share = el('button', {
-      class: 'button button-primary jr-excel-share', type: 'button', 'data-action': 'excel-share', disabled: true,
-    }, 'Готовим файл…');
-    const error = el('p', { class: 'jr-excel-error', 'data-testid': 'excel-error', hidden: true });
-    const sheet = openSheet({
-      title: 'Excel для бухгалтера',
-      body: el('div', { class: 'jr-excel-sheet' },
-        el('p', { class: 'jr-excel-line', 'data-testid': 'excel-period' },
-          `${periodLabel(state.period, today)}${filterText ? ` · Фильтры: ${filterText}` : ''}`),
-        el('p', { class: 'jr-excel-line muted' }, `Листы: ${SHEETS.join(', ')}`),
-        share,
-        error),
-    });
-    sheet.node.setAttribute('data-testid', 'excel-sheet');
-    let file = null;
-    // Built when the sheet opens: iOS shares only right after a tap (stage-2 rule).
-    exportExcel({ period: state.period, filter: state.filter, filterText, today }).then((result) => {
-      file = result;
-      share.disabled = false;
-      share.textContent = 'Поделиться';
-    }, (failure) => {
-      console.error(failure);
-      share.textContent = 'Поделиться';
-      error.textContent = `Не получилось: ${failure?.message ?? failure}`;
-      error.hidden = false;
-    });
-    share.addEventListener('click', async () => {
-      if (!file || share.disabled) return;
-      share.disabled = true;
-      error.hidden = true;
-      let sent = false;
-      try {
-        // The share is the first await of the tap.
-        sent = await deliverFile(file.blob, file.name);
-      } catch (failure) {
-        console.warn(failure);
-        error.textContent = failureText(failure);
-        error.hidden = false;
-      }
-      share.disabled = false;
-      if (sent) {
-        sheet.close();
-        toast(`Готово: ${file.name}`);
-      }
+    openExcelSheet({
+      period: state.period, filter: state.filter, filterText: data ? filterLabel(state.filter, data.refs) : '', today,
     });
   }
 

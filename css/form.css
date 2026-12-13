@@ -200,7 +200,7 @@
 /* Details: one grouped card, chips inside on the second surface. */
 .nr-details { display: flex; flex-direction: column; gap: 10px; }
 .nr-card .chip-group.in-card { padding: 10px 16px 12px; border-top: .5px solid var(--line); }
-.nr-card > :first-child { border-top: 0; }
+.nr-card > :first-child, .nr-card > .chip-group.in-card:first-child { border-top: 0; }
 .nr-card .chip-group-head { padding: 0 0 6px; }
 .nr-card .chip-group-label { text-transform: none; letter-spacing: 0; font-size: 13px; }
 .nr-card .chip { background: var(--surface-2); }
@@ -309,3 +309,72 @@
 .nr-date-option:active { background: var(--accent-soft); }
 .nr-date-value { color: var(--ink-2); font-size: 15px; font-variant-numeric: tabular-nums; }
 .nr-date-note { padding: 4px 4px 0; font-size: 13px; color: var(--ink-2); }
+
+/* Stage 5 (plan §5.2): the card of a debt mode — «Оплата долга», «Возврат аванса»,
+   «Возврат займа» — between the header and the amount, reachable over the open keypad. */
+.nr-debt-slot:empty { display: none; }
+.nr-debt-card { display: flex; flex-direction: column; gap: 2px; padding: 2px 4px 8px 14px; border-radius: 14px; background: var(--surface); }
+.nr-debt-top { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.nr-debt-title {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  text-align: left;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.nr-debt-name { min-width: 0; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.nr-debt-title svg, .nr-due svg { width: 14px; height: 14px; flex: none; fill: none; stroke: var(--ink-2); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.nr-debt-title.invalid { color: var(--danger); }
+.nr-debt-title:active, .nr-debt-cancel:active { opacity: .6; }
+.nr-debt-cancel { flex: none; min-height: var(--tap); padding: 0 10px; font-size: 14px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.nr-debt-sum { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding-right: 6px; }
+.nr-debt-line { flex: 1; min-width: 0; padding: 4px 0; font-size: 15px; font-weight: 500; line-height: 20px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.nr-debt-sum .chip { flex: none; }
+.nr-debt-card .chip { background: var(--surface-2); }
+.nr-debt-card .chip.selected { background: var(--accent); color: var(--accent-ink); }
+.nr-debt-items { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 2px 8px 0 0; list-style: none; font-size: 13px; line-height: 18px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.nr-debt-item { overflow-wrap: anywhere; }
+/* Overdue: the colour and the words «просрочено с …» (never colour alone). */
+.nr-debt-item.overdue { color: var(--danger); }
+.nr-debt-more { color: var(--ink-3); }
+
+/* «Основной долг» and «в т. ч. проценты» side by side; a new loan's rate or «Сверху». */
+.nr-parts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.nr-parts.single { grid-template-columns: minmax(0, 1fr); }
+.nr-amount-box.nr-part { min-width: 0; overflow: hidden; padding: 0 12px 6px; border-radius: 14px; }
+.nr-part .nr-amount-head { padding-top: 4px; }
+.nr-part .nr-amount-value { font-size: calc(var(--amount-size) * .62); }
+.nr-part .nr-amount-value.size-m, .nr-part .nr-amount-value.size-s { font-size: calc(var(--amount-size) * .5); }
+.nr-part .nr-sym.after { margin-left: 4px; font-size: 15px; }
+
+/* «Долг перед …: D · Оплатить долг ›» under «Кому»: one line, the whole of it a button. */
+.nr-hint {
+  display: block;
+  width: 100%;
+  min-height: var(--tap);
+  padding: 12px 4px;
+  text-align: left;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.nr-hint-action { color: var(--accent); font-weight: 600; white-space: nowrap; }
+.nr-hint:active { opacity: .6; }
+.nr-quick .chip-group + .nr-hint { margin-top: calc(-1 * var(--nr-gap)); }
+.nr-hint + .nr-hint { margin-top: calc(-1 * var(--nr-gap)); }
+
+/* «Заём»: the loan the money adds to, the choice of loans, the terms of a new one. */
+.nr-loan { display: flex; flex-direction: column; gap: 6px; }
+.nr-loan-line { color: var(--ink); overflow-wrap: anywhere; }
+.nr-loan.invalid .nr-loan-line { color: var(--danger); }
+.nr-accrual { display: flex; flex-direction: column; gap: 4px; margin-top: calc(-1 * var(--nr-gap) + 6px); }
+.nr-quiet { font-size: 13px; color: var(--ink-2); }
+.nr-due .row-value { font-variant-numeric: tabular-nums; }
+.nr-due.invalid .row-label { color: var(--danger); }

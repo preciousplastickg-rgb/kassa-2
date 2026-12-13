@@ -6,12 +6,13 @@
 // records changed (the store and the screens re-read them).
 import { Dexie, db, getSettings, insertRow, nowIso, updateRow, writeAudit } from './db.js';
 import { recordsChanged } from './changes.js';
-import { canEditInForm } from './describe.js';
+import { balanceAt as balanceOnDate } from './debts.js';
+import { canEditInForm, partyLabel } from './describe.js';
 import { makeRefs } from './refs.js';
 import { cleanName, findSimilar, LIMITS } from './names.js';
 import { SETTING_RULES, isIsoDate } from './settings-rules.js';
 import {
-  CURRENCIES, RATE_ONE, computeAmountKgs, computeRates, currencyInfo, formatDate, formatMoney, formatRate, rateOn, todayIso,
+  CURRENCIES, RATE_ONE, computeAmountKgs, computeRates, currencyInfo, formatDate, formatMoney, formatRate, interestKgs, rateOn, todayIso,
 } from './money.js';
 
 // Errors meant for the user: `message` is the Russian text to show.
@@ -250,22 +251,35 @@ export async function checkStarted() {
 // Checks of a record (SPEC §7.2, stage-3 plan 4.2) -----------------------------------
 
 const SERVICE_OUT = new Set(['opening', 'adjustment', 'loan_interest']);
-// «Заём» until stage 5; «Машина по бартеру» only comes from «Получили машину» (stage 6).
+// «Заём» is set by a borrow only (stage 5); «Машина по бартеру» only comes from
+// «Получили машину» (stage 6).
 const SERVICE_IN = new Set(['opening', 'adjustment', 'car_income', 'loan']);
-const LATER_DEBTS = new Set(['pay', 'refund', 'borrow', 'repay']);
 const KINDS = new Set(['in', 'out', 'move']);
+// kind · debt pairs a record can have (SPEC §4.2): plain, «В долг», «Оплата долга»,
+// «Возврат займа» (out); plain, «Возврат аванса», «Заём» (in); a move has no debt.
+const DEBTS_OF_KIND = {
+  out: new Set([null, 'credit', 'pay', 'repay']),
+  in: new Set([null, 'refund', 'borrow']),
+  move: new Set([null]),
+};
 
 const MESSAGES = {
   notFound: 'Не найдено',
   deleted: 'Запись удалена — сначала верните её',
   notEditable: 'Эту запись форма пока не меняет',
   undoStale: 'Запись уже изменена — отменять нечего',
+  loanDeleted: 'Заём удалён',
+  loanUsed: 'У займа есть записи — удалить нельзя',
 };
 
 const hasName = (entry) => Boolean(cleanName(entry?.name));
 
-// A wallet name read as plural («Наличные») takes «уйдут», others «уйдёт».
-const goes = (name) => (/(ые|ие)$/i.test(cleanName(name)) ? 'уйдут' : 'уйдёт');
+// A wallet name read as plural («Наличные») takes «уйдут», others «уйдёт»: «Наличные
+// уйдут в минус», «Оптима уйдёт в минус» (the form's warning and the delete toasts).
+export function walletVerb(name) {
+  return /(ые|ие)$/i.test(cleanName(name)) ? 'уйдут' : 'уйдёт';
+}
+const goes = walletVerb;
 
 // Whether a record (or draft) is an exchange that writes a rate row (SPEC §4.3): a move
 // between currencies with no car on either side.
@@ -283,13 +297,18 @@ function exchangeRateFields(record) {
 }
 
 // Pure (no DB). The checks of SPEC §7.2 for a draft, the same in the form (live) and in
-// saveRecord / updateRecord. ctx: { today, refs, balanceAt?, excludeId? }; balanceAt
-// (walletId, currency, date, { excludeId }) → integer | null, the balance at the END of
-// the date. Names still pending in draft.new_names count as chosen (saveDraft creates
-// them before the record). → { errors, warnings, fields } — fields: what to write, null
-// while there are errors.
+// saveRecord / updateRecord. ctx: { today, refs, balanceAt?, debtAt?, excludeId? };
+// balanceAt (walletId, currency, date, { excludeId }) → integer | null, the balance at the
+// END of the date; debtAt (kind, id, currency, date, { excludeId }) → integer | null, the
+// pair debt ('supplier', party_id, settle_currency) or the loan principal ('loan',
+// loan_id, currency ignored) at the END of the date (stage-5 plan §3.1). Without them no
+// minus / advance / overpay warnings (tests, import). Names still pending in
+// draft.new_names count as chosen (saveDraft creates them before the record).
+// → { errors, warnings, fields, loan } — fields: what to write, null while there are
+// errors; loan: the checked fields of draft.new_loan (a borrow that opens a loan; written
+// by saveRecord in the record's transaction), else null.
 export function checkRecord(draft, ctx = {}) {
-  const { today = todayIso(), refs = makeRefs(), balanceAt = null } = ctx;
+  const { today = todayIso(), refs = makeRefs(), balanceAt = null, debtAt = null } = ctx;
   const excludeId = ctx.excludeId ?? draft?.id ?? null;
   const errors = [];
   const warnings = [];
@@ -300,8 +319,9 @@ export function checkRecord(draft, ctx = {}) {
   // extra: { lead, amount } where the amount must stay readable on one cut line (the form
   // with its keypad open shows the lead cut and the amount whole).
   const warn = (code, field, message, extra = null) => warnings.push({ code, field, message, ...extra });
-  const result = () => ({ errors, warnings, fields: errors.length ? null : fields });
   let fields = null;
+  let newLoan = null;
+  const result = () => ({ errors, warnings, fields: errors.length ? null : fields, loan: errors.length ? null : newLoan });
 
   const kind = draft?.kind;
   if (!KINDS.has(kind)) {
@@ -309,9 +329,15 @@ export function checkRecord(draft, ctx = {}) {
     return result();
   }
   const debt = draft.debt || null; // the form's «Оплачено» may come as false
-  if (LATER_DEBTS.has(debt)) fail('later-stage', 'kind', 'Такая запись появится на этапе 5');
-  else if (debt !== null && !(debt === 'credit' && kind === 'out')) fail('invalid', 'debt', 'Неизвестный вид долга');
+  if (!DEBTS_OF_KIND[kind].has(debt)) fail('invalid', 'debt', 'Неизвестный вид долга');
   const credit = kind === 'out' && debt === 'credit';
+  const pay = kind === 'out' && debt === 'pay';
+  const repay = kind === 'out' && debt === 'repay';
+  const refund = kind === 'in' && debt === 'refund';
+  const borrow = kind === 'in' && debt === 'borrow';
+  // Pay, refund, borrow and repay: category, object, «за что», car and qty are the app's
+  // (stage-5 plan §3.1) — the draft's ones are ignored, never refused.
+  const debtMode = pay || refund || borrow || repay;
   const pending = draft.new_names ?? {};
 
   const date = draft.date;
@@ -328,7 +354,7 @@ export function checkRecord(draft, ctx = {}) {
 
   const note = String(draft.note ?? '').trim();
   if (note.length > LIMITS.note) fail('long-note', 'note', `Заметка — не длиннее ${LIMITS.note} знаков`);
-  let qty = draft.qty ?? null;
+  let qty = debtMode ? null : draft.qty ?? null;
   if (qty === 0) qty = null;
   if (qty !== null && !isPositiveInteger(qty)) fail('invalid', 'qty', 'Неверное количество');
   const tagIds = [...new Set(Array.isArray(draft.tag_ids) ? draft.tag_ids : [])];
@@ -360,15 +386,29 @@ export function checkRecord(draft, ctx = {}) {
     if (!isPositiveInteger(toAmount)) fail('bad-to-amount', 'to_amount', 'Введите, сколько получено');
   }
 
+  // The loan of a borrow or a repay: an existing live one (loan_id), or a new one opened
+  // by this borrow (draft.new_loan: party, currency and date of the record). The loan
+  // decides the record's кто.
+  let loan = null;
+  let loanId = null;
+  const opensLoan = borrow && Boolean(draft.new_loan);
+  if ((borrow || repay) && !opensLoan) {
+    loanId = draft.loan_id ?? null;
+    const row = loanId ? refs.loanById?.get(loanId) ?? null : null;
+    if (!loanId) fail('need-loan', 'loan', 'Выберите заём');
+    else if (!row || row.deleted_at) fail('not-found', 'loan', MESSAGES.notFound);
+    else loan = row;
+  }
+
   // Category, кто, object or car, «за что».
   let categoryId = null;
-  let partyId = draft.party_id ?? null;
+  let partyId = loan ? loan.party_id ?? null : draft.party_id ?? null;
   let objectId = null;
   let purposeId = null;
   let carId = null;
   if (partyId && !refs.partyById.has(partyId)) fail('not-found', 'party', MESSAGES.notFound);
   const partyChosen = Boolean(partyId) || hasName(pending.party);
-  if (kind === 'out' || kind === 'in') {
+  if ((kind === 'out' || kind === 'in') && !debtMode) {
     categoryId = draft.category_id ?? null;
     const category = categoryId ? refs.categoryById.get(categoryId) ?? null : null;
     if (!categoryId) fail('need-category', 'category', 'Выберите категорию');
@@ -410,6 +450,65 @@ export function checkRecord(draft, ctx = {}) {
       else if (category && !fits(purpose.category_id)) fail('wrong-purpose', 'purpose', 'Это «за что» из другой категории');
     } else if (hasName(pending.purpose) && category && !fits(pending.purpose.category_id)) {
       fail('wrong-purpose', 'purpose', 'Это «за что» из другой категории');
+    }
+  }
+
+  // Debts and loans (SPEC §4.2, §7.2; stage-5 plan §3.1).
+  let settle = null;
+  let settleCurrency = null;
+  let interest = null;
+  let dueDate = null;
+  if (credit) {
+    // «Отдать до» may be any day, the future too; no order check against the date.
+    dueDate = draft.due_date ?? null;
+    if (dueDate !== null && !isIsoDate(dueDate)) fail('bad-due', 'due_date', 'Неверная дата');
+  }
+  if (pay || refund) {
+    if (!partyChosen) fail('need-party', 'party', pay ? 'Выберите, кому' : 'Выберите, от кого');
+    settleCurrency = draft.settle_currency ?? currency;
+    const settleCurrencyOk = CODES.has(settleCurrency);
+    if (!settleCurrencyOk) fail('bad-currency', 'settle_currency', 'Неизвестная валюта');
+    const given = draft.settle !== null && draft.settle !== undefined;
+    settle = given ? draft.settle : settleCurrency === currency ? amount : null;
+    if (given && !Number.isSafeInteger(settle)) fail('bad-amount', 'settle', 'Введите сумму');
+    else if (settleCurrencyOk && currencyOk) {
+      if (settleCurrency === currency) {
+        if (amountOk && settle !== amount) fail('settle-mismatch', 'settle', 'Погашено должно быть равно сумме');
+      } else if (!(settle > 0)) fail('need-settle', 'settle', 'Введите, сколько погашено в валюте долга');
+    }
+  }
+  if (borrow) {
+    const loanCategory = refs.categoryByCode?.in?.get('loan') ?? null;
+    if (!loanCategory) fail('not-found', 'category', 'Нет категории «Заём»');
+    else categoryId = loanCategory.id;
+    if (opensLoan) {
+      if (!partyChosen) fail('need-party', 'party', 'Выберите, от кого');
+      const checked = checkLoan({ ...draft.new_loan, party_id: partyId, currency, start_date: date }, {
+        today, refs, partyPending: !partyId && partyChosen,
+      });
+      // party, currency and date are the record's own fields, checked above.
+      for (const error of checked.errors) if (!['party', 'currency', 'date'].includes(error.field)) fail(error.code, 'loan', error.message);
+      newLoan = checked.fields;
+    } else if (loan && currencyOk && currency !== loan.currency) {
+      fail('loan-currency', 'currency', `Заём в ${symbolOf(loan.currency)} — запись должна быть в той же валюте`);
+    }
+  }
+  if (repay) {
+    // Principal (settle) and interest in the loan's currency, missing = 0.
+    const part = (value, field) => {
+      if (value === null || value === undefined) return 0;
+      if (Number.isSafeInteger(value) && value >= 0) return value;
+      fail('bad-amount', field, 'Введите сумму');
+      return null;
+    };
+    settle = part(draft.settle, 'principal');
+    interest = part(draft.interest, 'interest');
+    settleCurrency = loan?.currency ?? null;
+    if (settle !== null && interest !== null) {
+      if (settle + interest === 0) fail('need-settle', 'principal', 'Введите основной долг или проценты');
+      else if (loan && amountOk && loan.currency === currency && settle + interest !== amount) {
+        fail('repay-mismatch', 'principal', 'Основной долг и проценты должны дать сумму');
+      }
     }
   }
 
@@ -466,6 +565,51 @@ export function checkRecord(draft, ctx = {}) {
     }
   }
 
+  // Debt minus on the record's date (SPEC §7.2 «Минус при записи…»): only the side that
+  // lowers a pair — a pay (advance) and a repay (overpay); later dates are «Проверить».
+  if (debtAt && pay && dateOk && amountOk && CODES.has(settleCurrency) && isPositiveInteger(settle) && partyChosen
+    && !errors.some((error) => error.field === 'party')) {
+    // A кто typed just now has no records, so no debt.
+    const owed = partyId ? debtAt('supplier', partyId, settleCurrency, date, { excludeId }) : 0;
+    if (Number.isSafeInteger(owed)) {
+      const party = partyLabel(refs.partyById.get(partyId)?.name ?? pending.party?.name ?? '');
+      const money = (value) => formatMoney(value, settleCurrency);
+      if (owed > 0 && settle > owed) {
+        warn('advance', 'settle', `Долг перед ${party} — ${money(owed)}, ${money(settle - owed)} станет авансом`,
+          { lead: `Долг перед ${party} — ${money(owed)},`, amount: `${money(settle - owed)} станет авансом` });
+      } else if (owed <= 0) {
+        warn('advance', 'settle', `Долга перед ${party} нет — ${money(settle)} станет авансом`,
+          { lead: `Долга перед ${party} нет —`, amount: `${money(settle)} станет авансом` });
+      }
+    }
+  }
+  if (debtAt && repay && loan && dateOk && Number.isSafeInteger(settle) && settle > 0) {
+    const principal = debtAt('loan', loan.id, null, date, { excludeId });
+    if (Number.isSafeInteger(principal) && settle > principal) {
+      const party = partyLabel(refs.partyById.get(loan.party_id)?.name ?? '');
+      const money = (value) => formatMoney(value, loan.currency);
+      if (principal > 0) {
+        warn('overpay', 'principal', `Заём ${party}: основной долг ${money(principal)}, ${money(settle - principal)} станет переплатой`,
+          { lead: `Заём ${party}: основной долг ${money(principal)},`, amount: `${money(settle - principal)} станет переплатой` });
+      } else {
+        warn('overpay', 'principal', `Заём ${party}: основного долга нет — ${money(settle)} станет переплатой`,
+          { lead: `Заём ${party}: основного долга нет —`, amount: `${money(settle)} станет переплатой` });
+      }
+    }
+  }
+  // Interest on a loan «Без процентов» (a repay migrated from 1.7.x whose interest is moved
+  // into «в т. ч. проценты», SPEC §11) is «переплата процентов» until the terms are fixed.
+  // Only new interest: an edit that keeps the record's own interest on its loan says nothing
+  // (ctx.before — the stored record of an edit).
+  const before = ctx.before ?? null;
+  const keptInterest = before?.debt === 'repay' && before.loan_id === loan?.id && before.interest === interest;
+  if (repay && loan && (loan.interest ?? 'none') === 'none' && Number.isSafeInteger(interest) && interest > 0 && !keptInterest) {
+    const party = partyLabel(refs.partyById.get(loan.party_id)?.name ?? '');
+    const money = formatMoney(interest, loan.currency);
+    warn('interest-none', 'interest', `Заём ${party} без процентов: ${money} станет переплатой процентов — сначала «Изменить условия» займа`,
+      { lead: `Заём ${party} без процентов:`, amount: `${money} станет переплатой процентов` });
+  }
+
   if (computed && dateOk) {
     const jumps = [];
     const check = (code, value, withSymbol) => {
@@ -507,9 +651,13 @@ export function checkRecord(draft, ctx = {}) {
   }
 
   if (computed) {
+    let interestKgsValue = null;
+    if (repay && Number.isSafeInteger(settle) && Number.isSafeInteger(interest) && settle + interest > 0) {
+      interestKgsValue = interestKgs({ amountKgs: computed.amountKgs, settle, interest });
+    }
     fields = {
       kind,
-      debt: credit ? 'credit' : null,
+      debt,
       date,
       wallet_id: walletId,
       currency,
@@ -528,11 +676,70 @@ export function checkRecord(draft, ctx = {}) {
       tag_ids: tagIds,
       qty,
       note,
+      settle: pay || refund || repay ? settle : null,
+      settle_currency: pay || refund || repay ? settleCurrency : null,
+      interest: repay ? interest : null,
+      interest_kgs: interestKgsValue,
+      loan_id: borrow || repay ? loanId : null,
+      due_date: dueDate,
     };
   } else if (!errors.length) {
     fail('invalid', null, 'Запись не сложилась — проверьте поля');
   }
   return result();
+}
+
+const LOAN_INTEREST = new Set(['none', 'month', 'fixed']);
+const LOAN_ACCRUAL = new Set(['days', 'months']);
+const MAX_RATE_BP = 100000; // 1 000 % a month
+// The fields of a loan row a user sets (SPEC §4.1 `loans`, §7.5).
+const LOAN_FIELDS = ['party_id', 'currency', 'interest', 'rate_bp', 'accrual', 'fixed_amount', 'start_date', 'due_date', 'note'];
+
+// Pure. The terms of a loan (stage-5 plan §3.3): кто, currency, interest none / month
+// (rate_bp 1…100 000, accrual days by default or months) / fixed (fixed_amount: a sum or
+// null «по договорённости»), start_date (not in the future), due_date (any day or null),
+// note. Fields that do not apply to the interest are stored null. partyPending: the кто
+// is a name the form creates with the record (no id yet).
+// → { errors: [{ code, field, message }], fields /* null while there are errors */ }
+export function checkLoan(fields, { today = todayIso(), refs = makeRefs(), partyPending = false } = {}) {
+  const errors = [];
+  const fail = (code, field, message) => {
+    if (errors.some((error) => error.field === field)) return;
+    errors.push({ code, field, message });
+  };
+  const input = fields ?? {};
+  const partyId = input.party_id ?? null;
+  if (!partyPending && (!partyId || !refs.partyById?.has(partyId))) fail('need-party', 'party', 'Выберите, от кого');
+  const currency = input.currency;
+  if (!CODES.has(currency)) fail('bad-currency', 'currency', 'Неизвестная валюта');
+  const interest = input.interest ?? 'none';
+  if (!LOAN_INTEREST.has(interest)) fail('invalid', 'interest', 'Выберите условия займа');
+  let rateBp = null;
+  let accrual = null;
+  let fixedAmount = null;
+  if (interest === 'month') {
+    rateBp = input.rate_bp;
+    if (!Number.isSafeInteger(rateBp) || rateBp < 1 || rateBp > MAX_RATE_BP) fail('bad-rate', 'rate', 'Введите ставку');
+    accrual = input.accrual ?? 'days';
+    if (!LOAN_ACCRUAL.has(accrual)) fail('invalid', 'accrual', 'Выберите: по дням или по месяцам');
+  } else if (interest === 'fixed') {
+    fixedAmount = input.fixed_amount ?? null;
+    if (fixedAmount !== null && !isPositiveInteger(fixedAmount)) fail('bad-amount', 'fixed_amount', 'Введите сумму');
+  }
+  const startDate = input.start_date;
+  if (!isIsoDate(startDate)) fail('bad-date', 'date', 'Неверная дата');
+  else if (startDate > today) fail('future-date', 'date', 'Дата позже сегодняшней');
+  const dueDate = input.due_date ?? null;
+  if (dueDate !== null && !isIsoDate(dueDate)) fail('bad-due', 'due_date', 'Неверная дата');
+  const note = String(input.note ?? '').trim();
+  if (note.length > LIMITS.note) fail('long-note', 'note', `Заметка — не длиннее ${LIMITS.note} знаков`);
+  if (errors.length) return { errors, fields: null };
+  return {
+    errors,
+    fields: {
+      party_id: partyId, currency, interest, rate_bp: rateBp, accrual, fixed_amount: fixedAmount, start_date: startDate, due_date: dueDate, note,
+    },
+  };
 }
 
 const firstError = (errors) => {
@@ -546,12 +753,17 @@ const hasPendingNames = (names) => Boolean(names) && (hasName(names.party) || ha
 const idList = (...ids) => [...new Set(ids.flat().filter((id) => typeof id === 'string' && id))];
 
 // Refs of the rows a draft points at, read inside the writer's transaction, and every
-// rate of its currencies (no scan of records: SPEC §12, save ≤ 100 ms).
+// rate of its currencies (no scan of records: SPEC §12, save ≤ 100 ms). The loan of
+// draft.loan_id is read even when soft-deleted (the check names it «Не найдено»), with its
+// кто; the «Заём» category by the `code` index.
 async function draftRefs(draft) {
+  const loans = (await db.loans.bulkGet(idList(draft.loan_id))).filter(Boolean);
   const wallets = (await db.wallets.bulkGet(idList(draft.wallet_id, draft.to_wallet_id, draft.car_id))).filter(Boolean);
   const purposes = (await db.purposes.bulkGet(idList(draft.purpose_id))).filter(Boolean);
-  const categories = (await db.categories.bulkGet(idList(draft.category_id, purposes.map((row) => row.category_id)))).filter(Boolean);
-  const parties = (await db.parties.bulkGet(idList(draft.party_id))).filter(Boolean);
+  const ownCategories = (await db.categories.bulkGet(idList(draft.category_id, purposes.map((row) => row.category_id)))).filter(Boolean);
+  const loanCategories = (await db.categories.where('code').equals('loan').toArray()).filter((row) => !ownCategories.some((own) => own.id === row.id));
+  const categories = [...ownCategories, ...loanCategories];
+  const parties = (await db.parties.bulkGet(idList(draft.party_id, loans.map((row) => row.party_id)))).filter(Boolean);
   const objects = (await db.objects.bulkGet(idList(draft.object_id))).filter(Boolean);
   const tags = (await db.tags.bulkGet(idList(Array.isArray(draft.tag_ids) ? draft.tag_ids : []))).filter(Boolean);
   // rateOn looks only at dates up to the record's own.
@@ -561,7 +773,7 @@ async function draftRefs(draft) {
   for (const code of currencies) {
     rates.push(...await db.rates.where('[currency+date]').between([code, Dexie.minKey], [code, upTo], true, true).toArray());
   }
-  return makeRefs({ wallets, categories, purposes, parties, objects, tags, rates });
+  return makeRefs({ wallets, categories, purposes, parties, objects, tags, loans, rates });
 }
 
 // The rate rows of a record: an exchange row carries the record's currency or to_currency
@@ -612,20 +824,28 @@ async function writeTypedRate(draft, fields, today) {
 // A new record from the form (no draft.id; pending new names go through save.js
 // saveDraft). Refs of the referenced rows and the rates of its currencies are read
 // inside the transaction, then checkRecord; the first error is thrown as LedgerError.
-// A typed rate → «Курсы»; the record (number = max + 1); an exchange → its rate row.
-// → { record, warnings } (minus warnings need opts.balanceAt).
-export async function saveRecord(draft, { today = todayIso(), balanceAt = null } = {}) {
+// A typed rate → «Курсы»; a borrow with draft.new_loan → its loan first (кто, currency
+// and start date of the record); the record (number = max + 1); an exchange → its rate
+// row. All in one transaction: a failed save leaves no loan behind.
+// → { record, loan /* the new loan or null */, warnings } (minus warnings need
+// opts.balanceAt, debt warnings opts.debtAt).
+export async function saveRecord(draft, { today = todayIso(), balanceAt = null, debtAt = null } = {}) {
   return write(RECORD_TABLES, async () => {
     if (draft?.id) throw new LedgerError('Правка записи — через updateRecord', { code: 'invalid' });
     if (hasPendingNames(draft?.new_names)) throw new LedgerError('Новые имена сохраняет форма', { code: 'invalid' });
     const { new_names: _names, ...clean } = draft ?? {};
     const refs = await draftRefs(clean);
-    const { errors, warnings, fields } = checkRecord(clean, { today, refs, balanceAt });
+    const { errors, warnings, fields, loan: loanFields } = checkRecord(clean, { today, refs, balanceAt, debtAt });
     if (errors.length) throw firstError(errors);
     await writeTypedRate(clean, fields, today);
+    let loan = null;
+    if (loanFields) {
+      loan = await insertRow('loans', { ...loanFields, deleted_at: null });
+      fields.loan_id = loan.id;
+    }
     const record = await insertRow('records', recordShape({ ...fields, number: await nextNumber() }));
     await syncExchangeRate(record, null);
-    return { record, warnings };
+    return { record, loan, warnings };
   }, ({ record }) => [record.id]);
 }
 
@@ -651,11 +871,22 @@ function draftOf(record) {
     tag_ids: record.tag_ids ?? [],
     qty: record.qty,
     note: record.note ?? '',
+    settle: record.settle ?? null,
+    settle_currency: record.settle_currency ?? null,
+    interest: record.interest ?? null,
+    loan_id: record.loan_id ?? null,
+    // Without it an edit of any imported credit would wipe its срок.
+    due_date: record.due_date ?? null,
   };
 }
 
 const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+// Invariant 2: changed → rate, amount_kgs and to_rate are recomputed; else the stored ones stay.
 const MONEY_FIELDS = ['amount', 'to_amount', 'currency', 'to_currency', 'wallet_id', 'to_wallet_id'];
+// Changed (or amount_kgs recomputed) → only interest_kgs is recomputed (D4).
+const SPLIT_FIELDS = ['settle', 'interest'];
+// The one debt change an edit may make: «Оплачено» ↔ «В долг» of an expense (stage 3).
+const PAID_OR_CREDIT = new Set([null, 'credit']);
 
 // Whether a «кто», «за что» or tag of the record is gone from its directory (merged away).
 async function lostReference(record) {
@@ -676,23 +907,33 @@ async function liveRecord(id) {
 }
 
 // Edit by the form (SPEC §7.3, example H). Only records canEditInForm and not deleted;
-// the kind never changes. The draft is merged into the record and checked like a new
-// one (without the record itself). rate, amount_kgs and to_rate are recomputed ONLY
-// when amount, to_amount, currency, to_currency, the wallets or the rate changed — with
-// the record's own rate unless a new one came in the draft; a changed currency never
-// reuses the old rate. Nothing changed → no write, before: null. → { record, before, warnings }
-export async function updateRecord(id, draft, { today = todayIso(), balanceAt = null } = {}) {
+// the kind and the debt never change (except «Оплачено» ↔ «В долг»), an edit never opens
+// a new loan (draft.new_loan → 'invalid'; it picks another live loan). The draft is
+// merged into the record and checked like a new one (without the record itself). rate,
+// amount_kgs and to_rate are recomputed ONLY when amount, to_amount, currency,
+// to_currency, the wallets or the rate changed — with the record's own rate unless a new
+// one came in the draft; a changed currency never reuses the old rate. interest_kgs of a
+// repay follows settle / interest or a recomputed amount_kgs. A pay or refund in the debt's
+// currency without `settle` in the draft settles its (new) amount. Nothing changed → no
+// write, before: null. → { record, before, warnings }
+export async function updateRecord(id, draft, { today = todayIso(), balanceAt = null, debtAt = null } = {}) {
   return write(RECORD_TABLES, async () => {
     const current = await liveRecord(id);
     if (!canEditInForm(current, await draftRefs(current))) {
       throw new LedgerError(MESSAGES.notEditable, { code: 'not-editable' });
     }
     if (hasPendingNames(draft?.new_names)) throw new LedgerError('Новые имена сохраняет форма', { code: 'invalid' });
-    const { new_names: _names, id: _id, ...changes } = draft ?? {};
-    if (changes.kind !== undefined && changes.kind !== current.kind) {
+    const { new_names: _names, id: _id, new_loan: newLoan, ...changes } = draft ?? {};
+    const currentDebt = current.debt || null;
+    const changedDebt = changes.debt === undefined ? currentDebt : changes.debt || null;
+    const debtSwap = current.kind === 'out' && PAID_OR_CREDIT.has(currentDebt) && PAID_OR_CREDIT.has(changedDebt);
+    if ((changes.kind !== undefined && changes.kind !== current.kind) || (changedDebt !== currentDebt && !debtSwap)) {
       throw new LedgerError('Вид записи при правке не меняется — удалите её и введите заново', { code: 'invalid', field: 'kind' });
     }
+    if (newLoan) throw new LedgerError('Новый заём — удалите запись и введите заново', { code: 'invalid', field: 'loan' });
     const next = { ...draftOf(current), ...changes, kind: current.kind, id };
+    if ((currentDebt === 'pay' || currentDebt === 'refund') && !('settle' in changes)
+      && (next.settle_currency ?? next.currency) === next.currency) next.settle = null;
     const newRate = changes.rate !== null && changes.rate !== undefined;
     const moneyChanged = MONEY_FIELDS.some((field) => !sameValue(next[field], current[field]))
       || (newRate && changes.rate !== current.rate);
@@ -701,9 +942,17 @@ export async function updateRecord(id, draft, { today = todayIso(), balanceAt = 
     if (!newRate) next.rate_typed = false;
 
     const refs = await draftRefs(next);
-    const { errors, warnings, fields } = checkRecord(next, { today, refs, balanceAt, excludeId: id });
+    const { errors, warnings, fields } = checkRecord(next, { today, refs, balanceAt, debtAt, excludeId: id, before: current });
     if (errors.length) throw firstError(errors);
-    if (!moneyChanged) Object.assign(fields, { rate: current.rate, amount_kgs: current.amount_kgs, to_rate: current.to_rate });
+    if (!moneyChanged) {
+      Object.assign(fields, { rate: current.rate, amount_kgs: current.amount_kgs, to_rate: current.to_rate });
+      if (fields.debt === 'repay' && Number.isSafeInteger(current.amount_kgs)) {
+        const splitChanged = SPLIT_FIELDS.some((field) => !sameValue(fields[field], current[field]));
+        fields.interest_kgs = splitChanged
+          ? interestKgs({ amountKgs: current.amount_kgs, settle: fields.settle, interest: fields.interest })
+          : current.interest_kgs ?? null;
+      }
+    }
 
     const diff = {};
     for (const [field, value] of Object.entries(fields)) {
@@ -776,32 +1025,58 @@ export async function undoUpdate(before, { after = null } = {}) {
     // pointed at again.
     if (after && current.updated_at !== after.updated_at) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
     if (await lostReference(before)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    // The loan the old version pointed at may have changed meanwhile (the edit freed it):
+    // gone, another lender or another currency → stale; soft-deleted → back with it, as
+    // restoreRecord does.
+    const loan = before.loan_id && (before.debt === 'borrow' || before.debt === 'repay') ? await db.loans.get(before.loan_id) : null;
+    if (before.loan_id && (before.debt === 'borrow' || before.debt === 'repay')) {
+      const currency = before.debt === 'borrow' ? before.currency : before.settle_currency ?? loan?.currency;
+      if (!loan || (before.party_id && loan.party_id !== before.party_id) || loan.currency !== currency) {
+        throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+      }
+    }
     await db.records.put(before);
     await writeAudit('records', before.id, 'undo', current, before);
+    if (loan?.deleted_at) await updateRow('loans', loan.id, { deleted_at: null }, 'restore');
     await syncExchangeRate(before, current);
     return before;
   }, (record) => [record.id]);
 }
 
+// Soft-deletes a loan nobody live points at any more (inside a writer's transaction).
+async function dropUnusedLoan(loanId) {
+  const loan = await db.loans.get(loanId);
+  if (!loan || loan.deleted_at) return;
+  const live = await db.records.where('loan_id').equals(loanId).filter((row) => !row.deleted_at).count();
+  if (live) return;
+  await updateRow('loans', loanId, { deleted_at: nowIso() }, 'delete');
+}
+
 // «Удалить» (invariant 6): deleted_at and the reason, the number stays taken; an
-// exchange's rate row goes. Already deleted → returned as it is. → record
-export async function deleteRecord(id, { reason = '' } = {}) {
+// exchange's rate row goes. Already deleted → returned as it is. dropLoan (a loan id):
+// that loan is soft-deleted in the same transaction when no other live record points at
+// it («Отменить» of a borrow that opened its loan: both go). → record
+export async function deleteRecord(id, { reason = '', dropLoan = null } = {}) {
   let changed = false;
   return write(RECORD_TABLES, async () => {
     const record = id ? await db.records.get(id) : null;
     if (!record) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
-    if (record.deleted_at) return record;
-    const after = { ...record, deleted_at: nowIso(), delete_reason: cleanName(reason).slice(0, LIMITS.note) || null };
-    await db.records.put(after);
-    await writeAudit('records', id, 'delete', record, after);
-    await syncExchangeRate(after);
-    changed = true;
+    let after = record;
+    if (!record.deleted_at) {
+      after = { ...record, deleted_at: nowIso(), delete_reason: cleanName(reason).slice(0, LIMITS.note) || null };
+      await db.records.put(after);
+      await writeAudit('records', id, 'delete', record, after);
+      await syncExchangeRate(after);
+      changed = true;
+    }
+    if (dropLoan) await dropUnusedLoan(dropLoan);
     return after;
   }, (record) => (changed ? [record.id] : []));
 }
 
 // «Вернуть» from «Удалённые» or the toast: the same record and number back; an exchange
-// gets its rate row again. Live already → returned as it is. → record
+// gets its rate row again; a soft-deleted loan the record points at comes back with it
+// (SPEC §7.5). Live already → returned as it is. → record
 export async function restoreRecord(id) {
   let changed = false;
   return write(STARTED_TABLES, async () => {
@@ -813,9 +1088,174 @@ export async function restoreRecord(id) {
     await db.records.put(after);
     await writeAudit('records', id, 'restore', record, after);
     await syncExchangeRate(after);
+    const loan = record.loan_id ? await db.loans.get(record.loan_id) : null;
+    if (loan?.deleted_at) await updateRow('loans', loan.id, { deleted_at: null }, 'restore');
     changed = true;
     return after;
   }, (record) => (changed ? [record.id] : []));
+}
+
+// Loans (stage-5 plan §3.3) ------------------------------------------------------------
+
+// Refs a loan check needs: its кто (read inside the writer's transaction).
+async function loanRefs(fields) {
+  const parties = (await db.parties.bulkGet(idList(fields?.party_id))).filter(Boolean);
+  return makeRefs({ parties });
+}
+
+async function liveLoan(id) {
+  const loan = id ? await db.loans.get(id) : null;
+  if (!loan) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+  if (loan.deleted_at) throw new LedgerError(MESSAGES.loanDeleted, { code: 'deleted' });
+  return loan;
+}
+
+const loanTerms = (loan) => Object.fromEntries(LOAN_FIELDS.map((field) => [field, loan?.[field] ?? null]));
+
+// «Ещё → Займы» «+»: a loan without records yet (its money comes with a «Заём» record).
+// fields: { party_id, currency, interest, rate_bp, accrual, fixed_amount, start_date,
+// due_date, note } (checkLoan). → loan
+export async function addLoan(fields, { today = todayIso() } = {}) {
+  return write(RECORD_TABLES, async () => {
+    const { errors, fields: clean } = checkLoan(fields, { today, refs: await loanRefs(fields) });
+    if (errors.length) throw firstError(errors);
+    return insertRow('loans', { ...clean, deleted_at: null });
+  });
+}
+
+// «Изменить условия» — an error fix (SPEC §7.5): accrued interest is recomputed, stored
+// `interest` of repays never changes. With records (live or deleted) the кто and the
+// currency stay. changes ⊆ LOAN_FIELDS. → { loan, before /* null when nothing changed */ }
+export async function updateLoan(id, changes, { today = todayIso() } = {}) {
+  const unknown = Object.keys(changes ?? {}).filter((key) => !LOAN_FIELDS.includes(key));
+  if (unknown.length) throw new LedgerError('У займа меняются только условия, «от кого», валюта, даты и заметка', { code: 'invalid', field: unknown[0] });
+  return write(RECORD_TABLES, async () => {
+    const current = await liveLoan(id);
+    const next = { ...loanTerms(current), ...changes };
+    const { errors, fields } = checkLoan(next, { today, refs: await loanRefs(next) });
+    const used = await db.records.where('loan_id').equals(id).count();
+    if (used && (next.party_id ?? null) !== (current.party_id ?? null)) {
+      throw new LedgerError('У займа есть записи — от кого не поменять', { code: 'loan-party-locked', field: 'party' });
+    }
+    if (used && next.currency !== current.currency) {
+      throw new LedgerError('У займа есть записи — валюту не поменять', { code: 'loan-currency-locked', field: 'currency' });
+    }
+    if (errors.length) throw firstError(errors);
+    // The stored terms as checkLoan writes them (an imported loan may lack a default):
+    // only a real change writes.
+    const stored = checkLoan(loanTerms(current), { today: '9999-12-31', refs: await loanRefs(current), partyPending: true }).fields ?? loanTerms(current);
+    if (LOAN_FIELDS.every((field) => sameValue(fields[field], stored[field]))) return { loan: current, before: null };
+    const diff = Object.fromEntries(LOAN_FIELDS.filter((field) => !sameValue(fields[field], current[field])).map((field) => [field, fields[field]]));
+    return { loan: await updateRow('loans', id, diff), before: current };
+  });
+}
+
+// «Отменить» of «Условия изменены»: `before` comes back exactly with an 'undo' audit row.
+// A loan deleted, changed again (after: the row the toast belongs to) or whose кто is gone
+// since → nothing changes. → loan
+export async function undoLoanUpdate(before, { after = null } = {}) {
+  return write(STARTED_TABLES, async () => {
+    await checkStarted();
+    const current = await liveLoan(before?.id);
+    // The whole row, not updated_at: two changes may share a millisecond.
+    if (after && !sameRow(current, after)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    if (before.party_id && !(await db.parties.get(before.party_id))) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    const locked = before.party_id !== current.party_id || before.currency !== current.currency;
+    if (locked && await db.records.where('loan_id').equals(current.id).count()) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    await db.loans.put(before);
+    await writeAudit('loans', before.id, 'undo', current, before);
+    return before;
+  });
+}
+
+// «Удалить заём» (and «Отменить» of «Заём добавлен»): soft — deleted_at = now. A live
+// record points at it → 'loan-used'. Already deleted → returned as it is. → loan
+export async function deleteLoan(id) {
+  return write(RECORD_TABLES, async () => {
+    const loan = id ? await db.loans.get(id) : null;
+    if (!loan) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+    if (loan.deleted_at) return loan;
+    const live = await db.records.where('loan_id').equals(id).filter((row) => !row.deleted_at).count();
+    if (live) throw new LedgerError(MESSAGES.loanUsed, { code: 'loan-used' });
+    return updateRow('loans', id, { deleted_at: nowIso() }, 'delete');
+  });
+}
+
+// «Отменить» of «Заём удалён». Live already → returned as it is; its кто gone since → stale. → loan
+export async function restoreLoan(id) {
+  return write(STARTED_TABLES, async () => {
+    await checkStarted();
+    const loan = id ? await db.loans.get(id) : null;
+    if (!loan) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+    if (!loan.deleted_at) return loan;
+    if (loan.party_id && !(await db.parties.get(loan.party_id))) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    return updateRow('loans', id, { deleted_at: null }, 'restore');
+  });
+}
+
+// «Сверить остаток» (SPEC §7.3, stage-5 plan §3.5) ----------------------------------------
+
+// facts: [{ currency, amount }] — what the wallet holds at the END of `date` (minor units,
+// 0 and minus allowed: a person may have spent their own). One transaction: per currency
+// the balance by the wallet's records at the end of `date` (the opening rule of
+// balanceAt), diff = fact − balance, and for a diff ≠ 0 one «Корректировка» record (in
+// for a plus, out for a minus) of |diff| on that date, at the rate on the date, with the
+// note given or «Сверка остатка: по записям N, факт M». Cars → 'car-later'; nothing to
+// write → 'no-difference'. Undo: deleteRecord of each with reason «Отменено».
+// → { records, diffs: [{ currency, before, fact, diff }] }
+export async function addAdjustments(walletId, date, facts, { note = '', today = todayIso() } = {}) {
+  return write(RECORD_TABLES, async () => {
+    const wallet = walletId ? await db.wallets.get(walletId) : null;
+    if (!wallet) throw new LedgerError('Кошелёк не найден', { code: 'not-found', field: 'wallet' });
+    if (wallet.kind === 'car') throw new LedgerError('Записи машин появятся на этапе 6', { code: 'car-later', field: 'wallet' });
+    checkDate(date, today);
+    const given = cleanName(note);
+    if (given.length > LIMITS.note) throw new LedgerError(`Заметка — не длиннее ${LIMITS.note} знаков`, { code: 'long-note', field: 'note' });
+    const seen = new Set();
+    for (const fact of facts ?? []) {
+      checkCurrency(fact?.currency);
+      if (seen.has(fact.currency)) throw new LedgerError('Валюта указана дважды', { code: 'invalid', field: 'currency' });
+      seen.add(fact.currency);
+      if (!Number.isSafeInteger(fact.amount)) throw new LedgerError('Введите сумму', { code: 'bad-amount', field: 'amount' });
+    }
+
+    const categories = await db.categories.where('code').anyOf('adjustment', 'opening').toArray();
+    const adjustment = (kind) => categories.find((row) => row.code === 'adjustment' && row.kind === kind);
+    const openingIds = new Set(categories.filter((row) => row.code === 'opening').map((row) => row.id));
+    // Only this wallet's records: indexed queries on both sides of a move.
+    const byId = new Map();
+    for (const field of ['wallet_id', 'to_wallet_id']) {
+      for (const row of await db.records.where(field).equals(walletId).toArray()) byId.set(row.id, row);
+    }
+    const own = [...byId.values()];
+
+    const diffs = [];
+    const records = [];
+    for (const fact of facts ?? []) {
+      const before = balanceOnDate(own, walletId, fact.currency, date, { openingIds });
+      const diff = fact.amount - before;
+      diffs.push({ currency: fact.currency, before, fact: fact.amount, diff });
+      if (diff === 0) continue;
+      const kind = diff > 0 ? 'in' : 'out';
+      const category = adjustment(kind);
+      if (!category) throw new LedgerError('Нет категории «Корректировка»', { code: 'not-found', field: 'category' });
+      const rate = (await rateOnDate(fact.currency, date))?.rate ?? null;
+      if (!isPositiveInteger(rate)) throw new LedgerError(noRateMessage(fact.currency, date), { code: 'no-rate', field: 'rate' });
+      const money = (value) => formatMoney(value, fact.currency);
+      records.push(await insertRecord({
+        kind,
+        date,
+        wallet_id: walletId,
+        currency: fact.currency,
+        amount: Math.abs(diff),
+        rate,
+        category_id: category.id,
+        note: given || `Сверка остатка: по записям ${money(before)}, факт ${money(fact.amount)}`,
+      }, { today }));
+    }
+    if (!records.length) throw new LedgerError('Разницы нет — записывать нечего', { code: 'no-difference' });
+    return { records, diffs };
+  }, ({ records }) => records.map((record) => record.id));
 }
 
 const MERGE_SCOPES = { parties: 'party_id', purposes: 'purpose_id', tags: 'tag_ids' };

@@ -1,14 +1,15 @@
 // Russian words for records (stage-3 plan 4.4): labels, titles, amounts, the save
 // toast, row lines, day titles, filter titles and the lines of «История». Pure: refs is
 // a Refs object of js/refs.js; nothing here reads or writes the database.
-import { currencyInfo, formatDate, formatDayMonth, formatMoney, formatRate, todayIso } from './money.js';
+import { currencyInfo, formatDate, formatDayMonth, formatMoney, formatRate, parseAmount, todayIso } from './money.js';
 import { shortName } from './names.js';
 
 const NBSP = ' ';
 const LEGAL_FORM = /^(осоо|ооо|ип|оао|зао|общество с ограниченной ответственностью|индивидуальный предприниматель)\s+/i;
 const IN_FORM_CODES = new Set(['accounting', 'supplier_refund', 'other_income']);
 const SERVICE_CODES = new Set(['opening', 'adjustment', 'loan_interest', 'loan', 'car_income']);
-const LATER_DEBTS = new Set(['pay', 'refund', 'borrow', 'repay']);
+// Debts the form writes in its own modes (stage 5), with the kind each belongs to.
+const DEBT_KINDS = { pay: 'out', repay: 'out', refund: 'in', borrow: 'in' };
 
 const DEBT_LABELS = {
   credit: 'В долг', pay: 'Оплата долга', repay: 'Возврат займа', refund: 'Возврат аванса', borrow: 'Заём',
@@ -97,24 +98,35 @@ export function amountText(record) {
   return formatMoney(-(record.amount ?? 0), record.currency);
 }
 
+// What a debt record did, after its amount in the save toast (stage-5 plan §3.6).
+const DEBT_TOAST = { pay: 'оплата долга', refund: 'возврат аванса', borrow: 'заём', repay: 'возврат займа' };
+
 // SPEC §6.2: «№ 512 · Пример-Бетон −120 000» — сом without the word, other currencies
-// with their symbol («№ 513 · Пример-Техника −$1 500»).
+// with their symbol («№ 513 · Пример-Техника −$1 500»); a debt record says what it did:
+// «№ 514 · Пример-Бетон −50 000 · оплата долга» (возврат аванса, заём, возврат займа).
 export function toastText(record, refs) {
   const party = record.party_id ? refs?.partyById?.get(record.party_id) : null;
   const label = party ? partyLabel(party.name) : recordTitle(record, refs).split(' · ')[0];
   const amount = amountText(record).replaceAll(`${NBSP}сом`, '');
-  return `№ ${record.number} · ${label} ${amount}`;
+  const what = DEBT_TOAST[record.debt];
+  return `№ ${record.number} · ${label} ${amount}${what ? ` · ${what}` : ''}`;
 }
 
-// Whether the stage-3 form edits and repeats the record. true: an expense (paid or
-// bought in debt) not from a car; an income «От бухгалтерии», «Возврат от поставщика»,
-// «Прочий приход» or a category added by the user; a move without a car. false:
-// «Начальный остаток», «Корректировка», service categories, pay, refund, borrow,
-// repay and records of cars (their stages).
+// Whether the form edits and repeats the record. true: an expense (paid or bought in
+// debt) not from a car; an income «От бухгалтерии», «Возврат от поставщика», «Прочий
+// приход» or a category added by the user; a move without a car; a pay, refund, borrow
+// or repay not from a car (stage 5; a borrow with «Заём», the others without a service
+// category). false: «Начальный остаток», «Корректировка», other service categories and
+// records of cars (stage 6).
 export function canEditInForm(record, refs) {
-  if (!record || LATER_DEBTS.has(record.debt)) return false;
+  if (!record) return false;
   const wallet = walletOf(refs, record.wallet_id);
   if (isCar(wallet)) return false;
+  if (DEBT_KINDS[record.debt]) {
+    if (record.kind !== DEBT_KINDS[record.debt] || record.car_id) return false;
+    const code = categoryOf(refs, record)?.code;
+    return !SERVICE_CODES.has(code) || (record.debt === 'borrow' && code === 'loan');
+  }
   if (record.kind === 'move') return !isCar(walletOf(refs, record.to_wallet_id)) && !record.car_id;
   const category = categoryOf(refs, record);
   if (!category || category.kind !== record.kind || SERVICE_CODES.has(category.code)) return false;
@@ -140,7 +152,13 @@ export function filterLabel(filter, refs) {
   const parts = [];
   if (filter.object) parts.push(filter.object === 'none' ? 'Без объекта' : shortName(name(refs?.objectById, filter.object) ?? '') || null);
   if (filter.party) parts.push(filter.party === 'none' ? 'Не указано, кому' : partyLabel(name(refs?.partyById, filter.party) ?? '') || null);
+  if (filter.loan) {
+    const loan = refs?.loanById?.get(filter.loan);
+    const party = loan?.party_id ? refs?.partyById?.get(loan.party_id) : null;
+    parts.push(`Заём: ${party ? partyLabel(party.name) : '—'}`);
+  }
   if (filter.category) parts.push(name(refs?.categoryById, filter.category));
+  if (filter.line) parts.push(moneyLineLabel(filter.line, refs));
   if (filter.purpose) parts.push(name(refs?.purposeById, filter.purpose));
   if (filter.tag) parts.push(filter.tag === 'none' ? 'Без метки' : name(refs?.tagById, filter.tag));
   if (filter.wallet) parts.push(name(refs?.walletById, filter.wallet));
@@ -152,6 +170,68 @@ export function filterLabel(filter, refs) {
   if (filter.noObject) parts.push('Без объекта');
   if (filter.noPurpose) parts.push('Без „за что“');
   return parts.filter(Boolean).join(' · ');
+}
+
+// Loans and «Деньги» in words (stage-5 plan §3.6) ---------------------------------------
+
+// «3,5» of a rate in basis points per month (rate_bp 350): up to two decimals, no zeros
+// at the end ('3', '2,5', '0,25').
+export function formatRatePercent(rateBp) {
+  if (!Number.isSafeInteger(rateBp)) return '';
+  const whole = Math.trunc(rateBp / 100);
+  const frac = String(Math.abs(rateBp % 100)).padStart(2, '0').replace(/0+$/, '');
+  return frac ? `${whole},${frac}` : String(whole);
+}
+
+// A typed rate in % a month → rate_bp: '3' → 300, '2,5' → 250, '0,25' → 25 (comma or
+// point, up to 2 decimals, more than 0, at most 1 000 %). Anything else → null.
+export function parseRatePercent(text) {
+  const value = parseAmount(String(text ?? '').trim());
+  return value !== null && value > 0 && value <= 100000 ? value : null;
+}
+
+// The terms of a loan: «Без процентов», «3 % в месяц, по дням», «2,5 % в месяц, по
+// месяцам», «Сверху 10 000 сом», «Сверху — по договорённости» (a no-break space before %).
+export function termsText(loan) {
+  if (!loan) return '';
+  if (loan.interest === 'month') {
+    const how = loan.accrual === 'months' ? 'по месяцам' : 'по дням';
+    return `${formatRatePercent(loan.rate_bp)}${NBSP}% в месяц, ${how}`;
+  }
+  if (loan.interest === 'fixed') {
+    return Number.isSafeInteger(loan.fixed_amount) ? `Сверху ${formatMoney(loan.fixed_amount, loan.currency)}` : 'Сверху — по договорённости';
+  }
+  return 'Без процентов';
+}
+
+// Labels of the «Деньги» lines (stage-5 plan §4.6) that are not categories.
+const MONEY_LINES = Object.freeze({
+  start: 'На начало',
+  openings: 'Начальные остатки',
+  refund: 'Возврат авансов',
+  boss_in: 'Шеф дал',
+  car_in: 'Деньги за машины',
+  boss_out: 'Вернули шефу',
+  pay: 'Оплата долгов',
+  repay: 'Возврат займов (основной)',
+  car_out: 'В машины',
+  transfer_diff: 'Разница переводов',
+  adjust: 'Корректировки',
+  bought: 'Обмен: куплено',
+  sold: 'Обмен: продано',
+  end: 'На конец',
+  spent_own: 'в т. ч. потрачено своих',
+  company: 'Деньги компании',
+});
+
+// The label of a «Деньги» line key: 'in:<category id>' / 'out:<category id>' → the
+// category's name ('in:none' / 'out:none' and a category not in refs → «Без категории»);
+// a fixed key → its words; an unknown key → ''.
+export function moneyLineLabel(key, refs) {
+  const text = String(key ?? '');
+  const match = /^(in|out):(.+)$/.exec(text);
+  if (match) return (match[2] !== 'none' && refs?.categoryById?.get(match[2])?.name) || 'Без категории';
+  return Object.hasOwn(MONEY_LINES, text) ? MONEY_LINES[text] : '';
 }
 
 // Names of record fields in «История» (deleted_at and delete_reason are not listed: the
@@ -175,6 +255,11 @@ export const FIELD_NAMES = Object.freeze({
   debt: 'Оплата',
   car_id: 'Машина',
   amount_kgs: 'В сомах',
+  settle: 'Погашено в валюте долга',
+  settle_currency: 'Валюта долга',
+  interest: 'в т. ч. проценты',
+  loan_id: 'Заём',
+  due_date: 'Отдать до',
 });
 
 const BISHKEK_OFFSET_MS = 6 * 3600 * 1000; // Kyrgyzstan: UTC+6 all year, no daylight saving time
@@ -222,17 +307,34 @@ function moneyChange(before, after, beforeCurrency, afterCurrency) {
   return `${left} → ${right}`;
 }
 
+// «от Пример-Финанс, 3 % в месяц, по дням» of a loan id (history: «Заём от …»).
+function loanText(refs, id) {
+  const loan = id ? refs?.loanById?.get(id) : null;
+  if (!loan) return EMPTY;
+  const party = loan.party_id ? refs?.partyById?.get(loan.party_id) : null;
+  const terms = termsText(loan);
+  return `от ${party ? partyLabel(party.name) : EMPTY}, ${terms.charAt(0).toLowerCase()}${terms.slice(1)}`;
+}
+
+// The currency of settle and interest: the debt's (loan's) currency, else the record's.
+const settleCurrencyOf = (record) => record?.settle_currency ?? record?.currency;
+
 function fieldChange(field, before, after, refs, lostNames) {
-  const label = FIELD_NAMES[field];
+  // The settle of a repay is its principal (the record card calls it so too).
+  const label = field === 'settle' && (after?.debt ?? before?.debt) === 'repay' ? 'Основной долг' : FIELD_NAMES[field];
   const from = before?.[field];
   const to = after?.[field];
   let text;
   if (field === 'amount') text = moneyChange(from, to, before?.currency, after?.currency);
   else if (field === 'to_amount') text = moneyChange(from, to, before?.to_currency, after?.to_currency);
   else if (field === 'amount_kgs') text = moneyChange(from, to, 'KGS', 'KGS');
+  else if (field === 'settle' || field === 'interest') text = moneyChange(from, to, settleCurrencyOf(before), settleCurrencyOf(after));
+  else if (field === 'loan_id') return `${label} ${loanText(refs, from)} → ${loanText(refs, to)}`;
   else if (field === 'rate') text = `${from ? formatRate(from) : EMPTY} → ${to ? formatRate(to) : EMPTY}`;
-  else if (field === 'date') text = `${from ? formatDate(from) : EMPTY} → ${to ? formatDate(to) : EMPTY}`;
-  else if (field === 'currency' || field === 'to_currency') text = `${from ? symbolOf(from) : EMPTY} → ${to ? symbolOf(to) : EMPTY}`;
+  else if (field === 'date' || field === 'due_date') text = `${from ? formatDate(from) : EMPTY} → ${to ? formatDate(to) : EMPTY}`;
+  else if (field === 'currency' || field === 'to_currency' || field === 'settle_currency') {
+    text = `${from ? symbolOf(from) : EMPTY} → ${to ? symbolOf(to) : EMPTY}`;
+  }
   else if (field === 'debt') {
     const debtText = (value) => (value ? DEBT_LABELS[value] ?? value : 'Оплачено');
     text = `${debtText(from)} → ${debtText(to)}`;
@@ -251,11 +353,14 @@ function fieldChange(field, before, after, refs, lostNames) {
 
 // «В сомах» of a сом record is its «Сумма» again: it is left out there.
 const kgsEcho = (record) => record?.currency === 'KGS' && record.amount_kgs === record.amount;
+// So is «Погашено» of a pay or refund in the debt's own currency.
+const settleEcho = (record) => record?.debt !== 'repay' && settleCurrencyOf(record) === record?.currency && record?.settle === record?.amount;
 
 function changesText(before, after, refs, lostNames) {
   return Object.keys(FIELD_NAMES)
     .filter((field) => !same(before?.[field], after?.[field]))
     .filter((field) => field !== 'amount_kgs' || !(kgsEcho(before) && kgsEcho(after)))
+    .filter((field) => field !== 'settle' || !(settleEcho(before) && settleEcho(after)))
     .map((field) => fieldChange(field, before, after, refs, lostNames))
     .join('; ');
 }

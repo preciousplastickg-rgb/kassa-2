@@ -4,29 +4,34 @@
 // database.
 import { CURRENCIES, formatMoney, monthOf, parseAmount, todayIso } from './money.js';
 import { normalizeName } from './names.js';
-import { isPeriod, matchRow, periodRange, pivot } from './pivot.js';
+import { isMoneyLine, isPeriod, lineByCurrency, matchRow, periodRange, pivot } from './pivot.js';
 
 const CURRENCY_CODES = new Set(CURRENCIES.map((currency) => currency.code));
 const KINDS = new Set(['in', 'out', 'move', 'credit', 'pay', 'borrow', 'repay']);
-const TABS = new Set(['home', 'journal', 'objects', 'more']);
+const TABS = new Set(['home', 'journal', 'objects', 'reports', 'more']);
 const FLOWS = new Set(['in', 'out']); // the «Приход» / «Расход» totals tapped (matchRow f.flow)
 // Address key → FilterSpec field (pivot.js matchRow) for the id filters; 'none' = without it.
 const ID_KEYS = [
   ['object', 'object'], ['party', 'party'], ['category', 'category'], ['tag', 'tag'],
-  ['wallet', 'wallet'], ['purpose', 'purpose'], ['car', 'car'],
+  ['wallet', 'wallet'], ['purpose', 'purpose'], ['car', 'car'], ['loan', 'loan'],
 ];
 const FLAG_KEYS = [['debt', 'debt'], ['noobject', 'noObject'], ['nopurpose', 'noPurpose']];
 const NONE_ALLOWED = new Set(['object', 'party', 'category', 'tag', 'purpose', 'car']);
 // Order of the keys in a written address (stable, so the same state gives the same URL).
-const ORDER = ['period', 'object', 'party', 'category', 'tag', 'kind', 'flow', 'wallet', 'currency', 'purpose', 'car', 'debt', 'noobject', 'nopurpose', 'q', 'tab'];
+const ORDER = [
+  'period', 'object', 'party', 'category', 'tag', 'kind', 'flow', 'wallet', 'currency', 'purpose', 'car', 'debt', 'noobject', 'nopurpose',
+  'loan', 'line', 'q', 'tab',
+];
 const MAX_QUERY = 100;
 
 const isId = (value) => typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
 
 // URLSearchParams (or a query string) → { period, filter, q, tab }. period: this month when
 // absent or not a period; filter: a FilterSpec without dates (the period gives them; only
-// the set fields); q: the search text as typed (trimmed at the ends); tab: one of the four
-// stacks or null. Unknown keys and bad values are dropped, never thrown.
+// the set fields); q: the search text as typed (trimmed at the ends); tab: one of the five
+// stacks or null. Stage 5: loan (an id) and line (a «Деньги» line key, pivot.isMoneyLine:
+// in:<id>, out:<id>, in:none, out:none or a fixed key). Unknown keys and bad values are
+// dropped, never thrown.
 export function parseQuery(params, today = todayIso()) {
   const read = params instanceof URLSearchParams ? params : new URLSearchParams(params ?? '');
   const periodText = read.get('period');
@@ -43,6 +48,8 @@ export function parseQuery(params, today = todayIso()) {
   const currency = read.get('currency');
   if (CURRENCY_CODES.has(currency)) filter.currency = currency;
   for (const [key, field] of FLAG_KEYS) if (read.get(key) === '1') filter[field] = true;
+  const line = read.get('line');
+  if (isMoneyLine(line)) filter.line = line;
   const q = (read.get('q') ?? '').trim().slice(0, MAX_QUERY);
   const tab = TABS.has(read.get('tab')) ? read.get('tab') : null;
   return { period, filter, q, tab };
@@ -62,6 +69,7 @@ export function toParams({ period = null, filter = {}, q = '', tab = null } = {}
   if (FLOWS.has(filter?.flow)) values.flow = filter.flow;
   if (CURRENCY_CODES.has(filter?.currency)) values.currency = filter.currency;
   for (const [key, field] of FLAG_KEYS) if (filter?.[field] === true) values[key] = '1';
+  if (isMoneyLine(filter?.line)) values.line = filter.line;
   const text = String(q ?? '').trim().slice(0, MAX_QUERY);
   if (text) values.q = text;
   if (TABS.has(tab)) values.tab = tab;
@@ -121,9 +129,12 @@ export function newestRows(rows) {
 // newest first (newestRows). The rows are matched once (matchRow) and every sum is a
 // pivot over them (invariant 9). records: the records of the list, a payment split by
 // FIFO once (its matching parts decide whether it is in and how much it adds).
-// → { matched, records, dayIn, dayOut, inByCurrency, outByCurrency, debt }
+// → { matched, records, dayIn, dayOut, inByCurrency, outByCurrency, debt, lineByCurrency }
 //   dayIn / dayOut: by date × currency of in_kgs / out_kgs (their totals are the period's);
-//   inByCurrency / outByCurrency: in_amount / out_amount by currency; debt: cost_kgs of «в долг».
+//   inByCurrency / outByCurrency: in_amount / out_amount by currency; debt: cost_kgs of «в долг»;
+//   lineByCurrency (filter.line set, else null): the «Деньги» line's value by currency
+//   (pivot.lineByCurrency, signed: приход +, расход −) — the number the list was opened from
+//   (a repay row counts only its principal under `repay`, its interest under out:<Проценты…>).
 export function journalList(rows, { period, filter = {} }, today = todayIso()) {
   const range = periodRange(period, today);
   const spec = { ...filter, from: range.from, to: range.to };
@@ -142,6 +153,8 @@ export function journalList(rows, { period, filter = {} }, today = todayIso()) {
     inByCurrency: pivot(matched, { cols: 'in_currency', measure: 'in_amount' }),
     outByCurrency: pivot(matched, { cols: 'out_currency', measure: 'out_amount' }),
     debt: pivot(matched, { filter: (row) => row.debt === 'credit', measure: 'cost_kgs' }),
+    // «Начальные остатки» need every row (the balance before an opening), with the list's filter.
+    lineByCurrency: !filter?.line ? null : filter.line === 'openings' ? lineByCurrency(rows, 'openings', spec) : lineByCurrency(matched, filter.line),
   };
 }
 

@@ -59,9 +59,10 @@ export function parseRate(input) {
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
-// round_half_away(numerator / denominator), exact for any safe integers. A result
-// beyond ±2^53 would become an imprecise float (invariant 1): RangeError instead.
-function divideRounded(numerator, denominator) {
+// round_half_away(numerator / denominator), exact for any safe integers or BigInts (the
+// one rounding of loan interest, js/loans.js). A result beyond ±2^53 would become an
+// imprecise float (invariant 1): RangeError instead.
+export function divideRounded(numerator, denominator) {
   const n = BigInt(numerator);
   const d = BigInt(denominator);
   const negative = n < 0n !== d < 0n;

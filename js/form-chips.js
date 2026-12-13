@@ -171,12 +171,46 @@ export function needsRate(form) {
   return form.currency !== 'KGS' && !(exchange && form.to_currency === 'KGS');
 }
 
+// The debt modes of the form (stage 5): pay and repay in «Расход», refund and borrow in
+// «Приход». A credit («В долг») stays the boolean `debt` of an expense, as in stage 3.
+export const DEBT_MODES = Object.freeze(['pay', 'refund', 'borrow', 'repay']);
+const DEBT_MODE_SET = new Set(DEBT_MODES);
+
+// Whether a repay is entered in the loan's currency: then its amount is principal +
+// interest, not typed (stage-5 plan §5.2).
+export function repayInLoanCurrency(form) {
+  return form.debtKind === 'repay' && (form.settle_currency ?? form.currency) === form.currency;
+}
+
+// A typed amount that may be left empty → minor units or null (0 counts as empty).
+function optionalAmount(text) {
+  const value = parseAmount(text);
+  return value && value > 0 ? value : null;
+}
+
 // The numbers of the form's typed texts, as the draft carries them. A same-currency move
 // with «Получено» left empty receives what was sent. The rate: the typed text, else the
 // rate on the record's date (rateOnDate → rate row or null); rate_typed only when it was
 // typed in this form session (rateTyped), never for a record's own rate (plan 4.2.1).
+// Debt modes (stage 5): pay / refund settle the amount in the debt's currency, else the
+// typed «Погашено в валюте долга»; a repay's settle is «Основной долг», interest «в т. ч.
+// проценты», and in the loan's currency its amount is their sum; a new loan's rate in %
+// (rate_bp) and «Сверху» (fixed_amount).
 export function typedValues(form, { rateOnDate = () => null, rateTyped = false } = {}) {
-  const amount = parseAmount(form.typed?.amount) ?? 0;
+  let amount = parseAmount(form.typed?.amount) ?? 0;
+  let settle = null;
+  let interest = null;
+  if (form.debtKind === 'pay' || form.debtKind === 'refund') {
+    settle = (form.settle_currency ?? form.currency) === form.currency ? (amount > 0 ? amount : null) : optionalAmount(form.typed?.settle);
+  } else if (form.debtKind === 'repay') {
+    settle = optionalAmount(form.typed?.principal);
+    interest = optionalAmount(form.typed?.interest);
+    if (repayInLoanCurrency(form)) amount = (settle ?? 0) + (interest ?? 0);
+  }
+  const loanTerms = form.debtKind === 'borrow' && form.newLoan ? {
+    rate_bp: form.newLoan.interest === 'month' ? parseAmount(form.typed?.rate_percent) : null,
+    fixed_amount: form.newLoan.interest === 'fixed' ? optionalAmount(form.typed?.fixed_amount) : null,
+  } : null;
   const move = form.kind === 'move';
   const exchange = move && form.to_currency !== form.currency;
   let toAmount = null;
@@ -188,7 +222,10 @@ export function typedValues(form, { rateOnDate = () => null, rateTyped = false }
     to_amount: toAmount,
     rate,
     rate_typed: Boolean(rate) && rateTyped && Boolean(form.typed?.rate),
-    qty: form.kind === 'out' ? parseQty(form.typed?.qty) : null,
+    qty: form.kind === 'out' && !form.debtKind ? parseQty(form.typed?.qty) : null,
+    // Debt modes only: a stage-3 form gives the same numbers as before.
+    ...(form.debtKind ? { settle, interest } : {}),
+    ...(loanTerms ?? {}),
   };
 }
 
@@ -203,9 +240,14 @@ const plainMove = (record) => (record.to_currency ?? record.currency) === record
 // a move from a money wallet into a person (not «Шеф») → «Выдать»; other moves —
 // «Перевод». «Шеф дал» and «Выдать» have no «Получено», so a move with another currency
 // or amount received opens as «Перевод» (every field stays visible and kept).
-// refs: { walletById }. → { kind: 'out'|'in'|'move'|'give', source? }
+// Stage 5: a pay and a repay open in «Расход»; a refund in «Приход» with the source
+// «Возврат от поставщика» (it has no category of its own), a borrow with «Заём».
+// refs: { walletById, categoryByCode? }. → { kind: 'out'|'in'|'move'|'give', source? }
 export function formKindOf(record, refs) {
   if (record.kind === 'out') return { kind: 'out' };
+  if (record.kind === 'in' && record.debt === 'refund') {
+    return { kind: 'in', source: refs?.categoryByCode?.in?.get('supplier_refund')?.id ?? record.category_id ?? null };
+  }
   if (record.kind === 'in') return { kind: 'in', source: record.category_id ?? null };
   const from = refs?.walletById?.get(record.wallet_id) ?? null;
   const to = refs?.walletById?.get(record.to_wallet_id) ?? null;
@@ -215,11 +257,16 @@ export function formKindOf(record, refs) {
 }
 
 // Form fields for an edit (mode 'edit': the record's date; the rate kept as typed text
-// only when it is not the rate on the record's date in «Курсы», plan 2.3) or for
-// «Повторить» (mode 'repeat': today, today's rate, plan 2.3 / D8). rateOnDate(currency,
-// date) → rate row or null (without the record's own exchange row). Fields the
-// RecordDraft has no place for (due_date, template, period, import_ref, settle,
-// interest, deletion) are not taken.
+// only when it is not the rate on the record's date in «Курсы», plan 2.3), for
+// «Повторить» (mode 'repeat': today, today's rate, plan 2.3 / D8) or for a preset of
+// js/drafts.js (mode 'new': the preset's date, else today). rateOnDate(currency, date) →
+// rate row or null (without the record's own exchange row). Stage 5: the debt mode
+// (debtKind), settle / settle_currency (typed.settle only in another currency than the
+// debt's), a repay's «Основной долг» (typed.principal) and «в т. ч. проценты»
+// (typed.interest; interestTyped: an edit and «Повторить» keep the stored value, a preset's
+// interest follows the date until typed), loan_id, and the «Отдать до» of a credit (an
+// edit only: «Повторить» never copies it, §6.3). Fields the RecordDraft has no place for
+// (template, period, import_ref, deletion) are not taken.
 export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate = () => null } = {}) {
   const { kind, source = null } = formKindOf(record, refs);
   const boss = source === BOSS_SOURCE;
@@ -230,29 +277,60 @@ export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate 
     rate = typedRate(record.rate);
   }
   const knownTag = (id) => refs?.tagById ? refs.tagById.has(id) : true;
-  return {
+  const debtKind = DEBT_MODE_SET.has(record.debt) && (kind === 'out' || kind === 'in') ? record.debt : null;
+  const loanCurrency = record.loan_id ? refs?.loanById?.get(record.loan_id)?.currency ?? null : null;
+  let settleCurrency = null;
+  if (debtKind === 'repay') settleCurrency = record.settle_currency ?? loanCurrency ?? record.currency ?? 'KGS';
+  else if (debtKind) settleCurrency = record.settle_currency ?? record.currency ?? 'KGS';
+  const positive = (value) => (Number.isSafeInteger(value) && value > 0 ? typedAmount(value) : '');
+  let principal = '';
+  if (debtKind === 'repay') {
+    const sameCurrency = settleCurrency === record.currency;
+    const value = Number.isSafeInteger(record.settle) ? record.settle
+      : sameCurrency && Number.isSafeInteger(record.amount) ? record.amount - (record.interest ?? 0) : 0;
+    principal = positive(value);
+  }
+  const fields = {
     kind,
     source,
     debt: record.debt === 'credit',
-    date: mode === 'edit' ? record.date : today,
+    date: mode === 'edit' || (mode === 'new' && record.date) ? record.date : today,
     currency: record.currency ?? 'KGS',
     to_currency: kind === 'move' ? toCurrency : record.currency ?? 'KGS',
     typed: {
       amount: typedAmount(record.amount),
       to_amount: kind === 'move' && !plainMove(record) ? typedAmount(record.to_amount) : '',
-      qty: kind === 'out' ? typedQty(record.qty) : '',
+      qty: kind === 'out' && !debtKind ? typedQty(record.qty) : '',
       rate,
     },
     wallet_id: boss ? record.to_wallet_id : record.wallet_id ?? null,
     to_wallet_id: kind === 'move' || kind === 'give' ? record.to_wallet_id ?? null : null,
-    category_id: kind === 'out' ? record.category_id ?? null : null,
+    category_id: kind === 'out' && !debtKind ? record.category_id ?? null : null,
     party_id: kind === 'out' || (kind === 'in' && !boss) ? record.party_id ?? null : null,
-    object_id: kind === 'out' || (kind === 'in' && !boss) ? record.object_id ?? null : null,
-    car_id: kind === 'out' ? record.car_id ?? null : null,
-    purpose_id: kind === 'out' || (kind === 'in' && !boss) ? record.purpose_id ?? null : null,
+    object_id: (kind === 'out' || (kind === 'in' && !boss)) && !debtKind ? record.object_id ?? null : null,
+    car_id: kind === 'out' && !debtKind ? record.car_id ?? null : null,
+    purpose_id: (kind === 'out' || (kind === 'in' && !boss)) && !debtKind ? record.purpose_id ?? null : null,
     tag_ids: (record.tag_ids ?? []).filter(knownTag),
     note: record.note ?? '',
   };
+  // Stage 5: only the records that have them carry the debt fields (a stage-3 record
+  // gives the same fields as before).
+  if (debtKind) {
+    Object.assign(fields, {
+      debtKind,
+      settle_currency: settleCurrency,
+      interestTyped: debtKind === 'repay' && mode !== 'new',
+      loan_id: debtKind === 'repay' || debtKind === 'borrow' ? record.loan_id ?? null : null,
+      newLoan: null,
+    });
+    Object.assign(fields.typed, {
+      settle: (debtKind === 'pay' || debtKind === 'refund') && settleCurrency !== record.currency ? positive(record.settle) : '',
+      principal,
+      interest: debtKind === 'repay' ? positive(record.interest) : '',
+    });
+  }
+  if (record.debt === 'credit') fields.due_date = mode === 'edit' ? record.due_date ?? null : null;
+  return fields;
 }
 
 // Form → RecordDraft -------------------------------------------------------------------------
@@ -260,7 +338,10 @@ export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate 
 // The RecordDraft (plan 4.0) for the form's values. form: { id?, kind ('out'|'in'|'move'|
 // 'give'), source, debt, date, currency, to_currency, amount, to_amount, rate, rate_typed,
 // wallet_id, to_wallet_id, category_id, party_id, object_id, car_id, purpose_id, tag_ids,
-// qty, note }; amounts, rate and qty already integers. pending: Map of the ids the form
+// qty, note } — stage 5 adds debtKind ('pay'|'refund'|'borrow'|'repay'|null), settle,
+// settle_currency, interest, loan_id, due_date (a credit), newLoan ({ interest, accrual,
+// due_date } of a borrow that opens a loan) with rate_bp and fixed_amount (typedValues);
+// amounts, rate and qty already integers. pending: Map of the ids the form
 // gave to names typed in it (not yet in the database) → { name }; those go into new_names
 // and their ids become null (saveDraft creates them in the record's transaction). A
 // «за что» typed in the form belongs to the chosen category. Each kind sends only the
@@ -292,7 +373,10 @@ export function buildDraft(form, { pending = new Map(), bossId = null } = {}) {
     note: form.note ?? '',
   };
   let draft;
-  if (form.kind === 'out') {
+  if ((form.kind === 'out' && (form.debtKind === 'pay' || form.debtKind === 'repay'))
+    || (form.kind === 'in' && form.source !== BOSS_SOURCE && (form.debtKind === 'refund' || form.debtKind === 'borrow'))) {
+    draft = debtDraft(form, base, takeParty);
+  } else if (form.kind === 'out') {
     const credit = Boolean(form.debt);
     draft = {
       ...base,
@@ -306,6 +390,8 @@ export function buildDraft(form, { pending = new Map(), bossId = null } = {}) {
       purpose_id: takePurpose(form.purpose_id, form.category_id),
       qty: form.qty ?? null,
     };
+    // «Отдать до» of a credit (stage 5); a paid expense has none.
+    if (credit) draft.due_date = form.due_date ?? null;
   } else if (form.kind === 'in' && form.source === BOSS_SOURCE) {
     // «Шеф дал»: a move from «Шеф» into the chosen wallet (SPEC §4.2).
     draft = {
@@ -342,5 +428,38 @@ export function buildDraft(form, { pending = new Map(), bossId = null } = {}) {
   }
   if (form.id) draft.id = form.id;
   if (Object.keys(names).length) draft.new_names = names;
+  return draft;
+}
+
+// The RecordDraft of a debt mode (stage-5 plan §3.1, §5.2). Category, object, «за что»,
+// car and qty are the app's for these (the ledger ignores them): not sent. A pay or a
+// refund: кто, settle in settle_currency (in the debt's own currency settle = amount); a
+// repay: the loan, settle = «Основной долг», interest (the ledger takes the кто and
+// settle_currency from the loan); a borrow: an existing loan, or new_loan with the terms
+// typed in the form (кто, currency and date are the record's).
+function debtDraft(form, base, takeParty) {
+  const common = { ...base, kind: form.kind, debt: form.debtKind, wallet_id: form.wallet_id ?? null };
+  if (form.debtKind === 'pay' || form.debtKind === 'refund') {
+    return {
+      ...common, party_id: takeParty(form.party_id), settle: form.settle ?? null, settle_currency: form.settle_currency ?? form.currency,
+    };
+  }
+  if (form.debtKind === 'repay') {
+    return {
+      ...common, loan_id: form.loan_id ?? null, settle: form.settle ?? null, interest: form.interest ?? null,
+    };
+  }
+  const draft = { ...common, party_id: takeParty(form.party_id), loan_id: form.newLoan ? null : form.loan_id ?? null };
+  if (form.newLoan) {
+    const terms = form.newLoan;
+    draft.new_loan = {
+      interest: terms.interest ?? 'none',
+      rate_bp: terms.interest === 'month' ? form.rate_bp ?? null : null,
+      accrual: terms.interest === 'month' ? terms.accrual ?? 'days' : null,
+      fixed_amount: terms.interest === 'fixed' ? form.fixed_amount ?? null : null,
+      due_date: terms.due_date ?? null,
+      note: '',
+    };
+  }
   return draft;
 }

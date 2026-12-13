@@ -466,7 +466,7 @@ export async function whereUsed(table, id) {
     templateTest = (draft) => draft.wallet_id === id || draft.to_wallet_id === id || draft.car_id === id;
   } else if (table === 'parties') {
     add(await recordKeys('party_id', [id]));
-    loans = await db.loans.where('party_id').equals(id).count();
+    loans = await db.loans.where('party_id').equals(id).filter((loan) => !loan.deleted_at).count(); // a deleted loan never blocks (stage 5)
     cars = (await carWallets()).filter((row) => row.car?.buyer_id === id).length;
     templateTest = (draft) => draft.party_id === id;
   } else if (table === 'objects') {
@@ -636,14 +636,16 @@ export function mergedDetails(into, from) {
 const groupCount = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 
 // The question before a merge (stage-3 plan 2.9). records: the records of `from`,
-// deleted ones included (whereUsed); with none the first sentence is left out.
-export function mergeConfirmText(fromName, intoName, records) {
+// deleted ones included (whereUsed); with none the first sentence is left out. warnings:
+// texts of the advances the merge makes new or deeper (two кто, SPEC §7.2), one sentence.
+export function mergeConfirmText(fromName, intoName, records, warnings = []) {
   const parts = [];
   if (records > 0) {
     const noun = pluralRu(records, ['запись', 'записи', 'записей']);
     parts.push(`${groupCount(records)} ${noun} «${fromName}» ${noun === 'запись' ? 'перейдёт' : 'перейдут'} к «${intoName}».`);
   }
   parts.push(`«${fromName}» станет другим написанием «${intoName}»: при вводе найдётся «${intoName}».`);
+  if (warnings.length) parts.push(`После объединения: ${warnings.join('; ')}.`);
   parts.push('Отменить нельзя.');
   return parts.join(' ');
 }

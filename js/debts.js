@@ -8,7 +8,10 @@
 // functions below take `openingIds` (category ids, see openingCategoryIds) or read
 // `records.openingIds`, which js/store.js puts on the arrays it hands out. Without
 // either, an opening counts like any income or expense.
+import { principalOf } from './loans.js';
 import { CURRENCIES, addDays, latestRate, splitKgsParts, toKgs } from './money.js';
+
+export { principalOf };
 
 const isLive = (record) => !record.deleted_at;
 const keyOf = (walletId, currency) => `${walletId}|${currency}`;
@@ -356,13 +359,9 @@ export function owedByObject(allocation, refs, today) {
 
 // ---- Stage 4: supplier debts, loans, cars and «Проверить» (SPEC §4.4, §7.2) ---------
 
-// Principal settled by a repay in the loan's currency (SPEC §4.2): `settle`; an old row
-// without it in one currency: its amount less the interest.
-function principalOf(record) {
-  if (Number.isSafeInteger(record.settle)) return record.settle;
-  const currency = record.settle_currency ?? record.currency;
-  return currency === record.currency ? (record.amount ?? 0) - (record.interest ?? 0) : 0;
-}
+// principalOf (js/loans.js, re-exported above): the principal a repay settles in the
+// loan's currency (SPEC §4.2): `settle`; an old row without it in one currency: its
+// amount less the interest.
 
 // SPEC §4.4 долг_поставщику(p, c) = Σ credit.amount − Σ pay.settle + Σ refund.settle by
 // `${party_id}|${currency}` (credit: its own currency; pay / refund: settle_currency).
@@ -566,4 +565,278 @@ export function minuses(records, refs, { settings = null } = {}) {
   }
   rows.sort((a, b) => byDate(b.from, a.from) || minusRank(a.kind) - minusRank(b.kind) || byDate(a.key, b.key));
   return rows;
+}
+
+// ---- Stage 5: supplier state, debts on a date, minus after a delete / restore ---------
+// (stage-5 plan §4.3). Pure, nothing stored (invariant 3).
+
+const pairKey = (partyId, currency) => `${partyId ?? ''}|${currency}`;
+const pairDelta = (record) => (record.debt === 'credit' ? (record.amount ?? 0) : record.debt === 'pay' ? -settleOf(record) : settleOf(record));
+
+function splitPair(key) {
+  const at = key.lastIndexOf('|');
+  const party = key.slice(0, at);
+  return { party_id: party === '' ? null : party, currency: key.slice(at + 1) };
+}
+
+// Per pair party × currency (the pairs of supplierDebts): the debt (minus = advance), the
+// open items with their «за что» and срок, the advances. `allocation` is allocatePayments
+// of the same records (computed when null). The «за что» and срок come from a Map id →
+// credit built once (an excess refund is an open item without them). today: overdue =
+// due_date < today.
+// → Map 'party|cur' → { party_id, currency, debt,
+//     open: [{ debt_id, date, due_date, left, object_id, purpose_id, overdue }],   // oldest first
+//     advance, advances: [{ pay_id, date, left }], overdue, next_due, oldest }
+export function supplierState(records, allocation = null, { today = null } = {}) {
+  const alloc = allocation ?? allocatePayments(records);
+  const credits = new Map();
+  for (const record of records) if (isLive(record) && record.debt === 'credit') credits.set(record.id, record);
+  const result = new Map();
+  const stateOf = (key) => {
+    let state = result.get(key);
+    if (!state) {
+      const { party_id, currency } = splitPair(key);
+      result.set(key, (state = {
+        party_id, currency, debt: 0, open: [], advance: 0, advances: [], overdue: false, next_due: null, oldest: null,
+      }));
+    }
+    return state;
+  };
+  for (const [key, debt] of supplierDebts(records)) stateOf(key).debt = debt;
+  for (const item of alloc.open) {
+    const state = stateOf(pairKey(item.party_id, item.currency));
+    const credit = credits.get(item.debt_id) ?? null;
+    const due = credit?.due_date ?? null;
+    const overdue = due !== null && today !== null && due < today;
+    state.open.push({
+      debt_id: item.debt_id, date: item.date, due_date: due, left: item.left, object_id: item.object_id ?? null,
+      purpose_id: credit?.purpose_id ?? null, overdue,
+    });
+    if (overdue) state.overdue = true;
+    if (due !== null && (state.next_due === null || due < state.next_due)) state.next_due = due;
+    if (state.oldest === null || item.date < state.oldest) state.oldest = item.date;
+  }
+  for (const item of alloc.advances) {
+    const state = stateOf(pairKey(item.party_id, item.currency));
+    state.advances.push({ pay_id: item.pay_id, date: item.date, left: item.left });
+    state.advance += item.left;
+  }
+  return result;
+}
+
+// Pair debt party × currency at the END of `date` (records of later dates do not count;
+// excludeId leaves out the edited record). Minus = advance. → integer
+export function pairDebtAt(records, partyId, currency, date, { excludeId = null } = {}) {
+  const party = partyId ?? null;
+  let sum = 0;
+  for (const record of records) {
+    if (!isLive(record) || DEBT_ORDER[record.debt] === undefined || record.date > date) continue;
+    if (excludeId !== null && record.id === excludeId) continue;
+    if ((record.party_id ?? null) !== party || pairCurrency(record) !== currency) continue;
+    sum += pairDelta(record);
+  }
+  return sum;
+}
+
+// Principal of a loan at the END of `date` (Σ borrow.amount − Σ repay principal), same
+// rules. Minus = overpaid. → integer
+export function loanPrincipalAt(records, loanId, date, { excludeId = null } = {}) {
+  let sum = 0;
+  for (const record of records) {
+    if (!isLive(record) || record.loan_id !== loanId || record.date > date) continue;
+    if (record.debt !== 'borrow' && record.debt !== 'repay') continue;
+    if (excludeId !== null && record.id === excludeId) continue;
+    sum += record.debt === 'borrow' ? (record.amount ?? 0) : -principalOf(record);
+  }
+  return sum;
+}
+
+// The keys of minusAfterChange a record touches: wallet × currency of both sides (money
+// wallets → 'wallet', people without «Шеф» → 'person'; «Шеф», cars and unknown wallets
+// none), the supplier pair, the loan. fn(key, meta, entry) per key.
+function eachMinusKey(record, refs, openings, fn) {
+  const opening = isOpening(openings, record);
+  eachEffect(record, (wallet_id, currency, delta) => {
+    const wallet = refs?.walletById?.get(wallet_id);
+    const kind = wallet?.kind === 'money' ? 'wallet' : wallet?.kind === 'person' && !wallet.boss ? 'person' : null;
+    if (!kind) return;
+    fn(`w|${keyOf(wallet_id, currency)}`, { kind, wallet_id, currency }, {
+      date: record.date, number: record.number ?? 0, rank: opening ? 0 : 1, delta, id: record.id, opening,
+    });
+  });
+  if (DEBT_ORDER[record.debt] !== undefined) {
+    const party_id = record.party_id ?? null;
+    const currency = pairCurrency(record);
+    fn(`s|${pairKey(party_id, currency)}`, { kind: 'supplier', party_id, currency }, {
+      date: record.date, number: record.number ?? 0, rank: record.debt === 'credit' ? 0 : 1, delta: pairDelta(record), id: record.id, opening: false,
+    });
+  } else if ((record.debt === 'borrow' || record.debt === 'repay') && record.loan_id) {
+    const loan = refs?.loanById?.get(record.loan_id) ?? null;
+    const currency = loan?.currency ?? (record.debt === 'borrow' ? record.currency : record.settle_currency ?? record.currency);
+    fn(`l|${record.loan_id}`, { kind: 'loan', loan_id: record.loan_id, party_id: loan?.party_id ?? record.party_id ?? null, currency }, {
+      date: record.date, number: record.number ?? 0, rank: record.debt === 'borrow' ? 0 : 1,
+      delta: record.debt === 'borrow' ? (record.amount ?? 0) : -principalOf(record), id: record.id, opening: false,
+    });
+  }
+}
+
+function endOfDays(entries) {
+  entries.sort((a, b) => byDate(a.date, b.date) || a.number - b.number);
+  const days = [];
+  walkPair(entries, (day, value) => days.push([day, value]));
+  return days;
+}
+
+// Day by day over the days of either walk (a day without entries keeps the previous
+// value): the first day ≥ since where after < 0 and after < before.
+function worseFrom(beforeDays, afterDays, since) {
+  let i = 0;
+  let j = 0;
+  let before = 0;
+  let after = 0;
+  let found = null;
+  while (i < beforeDays.length || j < afterDays.length) {
+    const nextBefore = beforeDays[i]?.[0];
+    const nextAfter = afterDays[j]?.[0];
+    const day = nextAfter === undefined || (nextBefore !== undefined && nextBefore < nextAfter) ? nextBefore : nextAfter;
+    if (nextBefore === day) before = beforeDays[i++][1];
+    if (nextAfter === day) after = afterDays[j++][1];
+    if (found) {
+      if (after < found.min) found.min = after;
+      if (before < found.before_min) found.before_min = before;
+    } else if (day >= since && after < 0 && after < before) {
+      found = { from: day, min: after, before_min: Math.min(0, before) };
+    }
+  }
+  if (!found) return null;
+  found.end = after;
+  return found;
+}
+
+// SPEC §7.2 «Минус при записи, удалении и возврате», decision D13: the minuses a delete
+// (removeId) or a restore (add: the row as it will be, deleted_at null) — or both, an edit —
+// makes new or deeper, from the changed record's date on. Only the keys the changed record
+// touches are walked (one pass to collect them), each twice with walkPair (the order and
+// opening rule of minuses()): before = the live records now, after = with the change. A
+// worse day d ≥ date: after(d) < 0 and after(d) < before(d). from = the first worse day,
+// min = the lowest after(d) from it on, before_min = the lowest before(d) from it on (0 when
+// none is below zero), end = the value after the last entry. minuses() is not changed.
+// → [{ kind: 'wallet' | 'person' | 'supplier' | 'loan', wallet_id?, party_id?, loan_id?, currency,
+//      from, min, before_min, end }]
+export function minusAfterChange(records, refs, { removeId = null, add = null } = {}) {
+  const openings = openingSet(records, refs?.categories ? openingCategoryIds(refs) : null);
+  const removed = removeId === null ? null : records.find((record) => record.id === removeId && isLive(record)) ?? null;
+  const added = add ? { ...add, deleted_at: null } : null;
+  if (!removed && !added) return [];
+  const since = [removed?.date, added?.date].filter(Boolean).sort()[0];
+  const keys = new Map();
+  const collect = (record) => eachMinusKey(record, refs, openings, (key, meta) => {
+    if (!keys.has(key)) keys.set(key, { meta, before: [], after: [] });
+  });
+  if (removed) collect(removed);
+  if (added) collect(added);
+  const skip = new Set([removed?.id, added?.id].filter(Boolean));
+  for (const record of records) {
+    if (!isLive(record)) continue;
+    eachMinusKey(record, refs, openings, (key, meta, entry) => {
+      const pair = keys.get(key);
+      if (!pair) return;
+      pair.before.push(entry);
+      if (!skip.has(record.id)) pair.after.push({ ...entry });
+    });
+  }
+  if (added) {
+    eachMinusKey(added, refs, openings, (key, meta, entry) => keys.get(key)?.after.push(entry));
+  }
+  const changes = [];
+  for (const { meta, before, after } of keys.values()) {
+    const worse = worseFrom(endOfDays(before), endOfDays(after), since);
+    if (worse) changes.push({ ...meta, ...worse });
+  }
+  return changes;
+}
+
+// The lower of two day walks, day by day (a day missing in one keeps its previous value).
+function lowerOfDays(a, b) {
+  const days = [];
+  let i = 0;
+  let j = 0;
+  let left = 0;
+  let right = 0;
+  while (i < a.length || j < b.length) {
+    const nextA = a[i]?.[0];
+    const nextB = b[j]?.[0];
+    const day = nextB === undefined || (nextA !== undefined && nextA < nextB) ? nextA : nextB;
+    if (nextA === day) left = a[i++][1];
+    if (nextB === day) right = b[j++][1];
+    days.push([day, Math.min(left, right)]);
+  }
+  return days;
+}
+
+// The merge walk: after (both sides as one pair) against before (the lower side). A merged
+// advance is one run of days with after < 0; inside it the worse days are those with
+// after < before (both sides were below zero). → the run still open at the end, if it has
+// worse days: its first worse day, the lowest after on its worse days and end = after if the
+// last day is still worse (else 0: minusText then gives that lowest value); otherwise the
+// closed run with the deepest worse day, end 0. Date and amount always come from one run.
+function mergeWorse(beforeDays, afterDays) {
+  let i = 0;
+  let j = 0;
+  let before = 0;
+  let after = 0;
+  let run = null;
+  let best = null;
+  let worse = false;
+  const close = () => {
+    if (run?.from && (!best || run.min < best.min)) best = { from: run.from, min: run.min, before_min: run.before_min, end: 0 };
+    run = null;
+  };
+  while (i < beforeDays.length || j < afterDays.length) {
+    const nextBefore = beforeDays[i]?.[0];
+    const nextAfter = afterDays[j]?.[0];
+    const day = nextAfter === undefined || (nextBefore !== undefined && nextBefore < nextAfter) ? nextBefore : nextAfter;
+    if (nextBefore === day) before = beforeDays[i++][1];
+    if (nextAfter === day) after = afterDays[j++][1];
+    worse = after < 0 && after < before;
+    if (after >= 0) {
+      close();
+      continue;
+    }
+    run ??= { from: null, min: 0, before_min: 0 };
+    if (!worse) continue;
+    run.from ??= day;
+    if (after < run.min) run.min = after;
+    if (before < run.before_min) run.before_min = before;
+  }
+  if (run?.from) return { from: run.from, min: run.min, before_min: run.before_min, end: worse ? after : 0 };
+  return best;
+}
+
+// SPEC §7.2 «Минус при записи, удалении и возврате», CLAUDE.md invariant 7: merging the кто
+// `fromId` into `intoId` (§8.3). Only supplier pairs change (wallets keep their records, a
+// loan keeps its loan_id). Per currency, after = both parties' pay / credit / refund records
+// walked as one pair; before = the lower of the two pairs on each day, so a merge warns only
+// where the merged advance is new or deeper than either side had alone. Same shape as
+// minusAfterChange (kind 'supplier', party_id = intoId).
+export function minusAfterMerge(records, refs, fromId, intoId) {
+  if (!fromId || !intoId || fromId === intoId) return [];
+  const sides = new Map();
+  for (const record of records) {
+    if (!isLive(record) || DEBT_ORDER[record.debt] === undefined) continue;
+    if (record.party_id !== fromId && record.party_id !== intoId) continue;
+    const currency = pairCurrency(record);
+    if (!sides.has(currency)) sides.set(currency, { from: [], into: [] });
+    sides.get(currency)[record.party_id === fromId ? 'from' : 'into'].push({
+      date: record.date, number: record.number ?? 0, rank: record.debt === 'credit' ? 0 : 1, delta: pairDelta(record), id: record.id, opening: false,
+    });
+  }
+  const changes = [];
+  for (const [currency, { from, into }] of sides) {
+    if (!from.length) continue;
+    const before = lowerOfDays(endOfDays(from.map((entry) => ({ ...entry }))), endOfDays(into.map((entry) => ({ ...entry }))));
+    const worse = mergeWorse(before, endOfDays([...from, ...into]));
+    if (worse) changes.push({ kind: 'supplier', party_id: intoId, currency, ...worse });
+  }
+  return changes;
 }

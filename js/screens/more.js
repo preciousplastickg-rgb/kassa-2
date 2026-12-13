@@ -5,7 +5,8 @@
 import { uncheckedMinuses } from '../check-dot.js';
 import { getSettings } from '../db.js';
 import { updateSettings } from '../ledger.js';
-import { getRecords } from '../store.js';
+import { pluralRu } from '../money.js';
+import { getRecords, getView } from '../store.js';
 import { applyPlusSide, applyTheme } from '../theme.js';
 import { el } from '../ui/dom.js';
 import { badge } from '../ui/icons.js';
@@ -67,6 +68,7 @@ export function renderMore({ view, isCurrent }) {
   const side = el('span', { class: 'row-value', 'data-testid': 'row-value' });
   const danger = el('div', { class: 'more-danger', hidden: true });
   const imported = el('span', { class: 'row-sub', 'data-testid': 'more-import-date', hidden: true });
+  const loansOpen = el('span', { class: 'row-sub', 'data-testid': 'more-loans-open', hidden: true });
 
   // Values and the danger row appear once the settings are read (a few ms): no
   // «не указана» flashing before the company name.
@@ -130,6 +132,8 @@ export function renderMore({ view, isCurrent }) {
       link('Категории', '#/dir/categories?kind=out', 'more-categories', ['list', 'purple']),
       link('Метки', '#/dir/tags', 'more-tags', ['tag', 'brown']),
     ]),
+    // «Займы» (stage 5, plan §5.5): always here; «2 открытых» under it when there are.
+    menu(null, [link('Займы', '#/loans', 'more-loans', ['bank', 'purple'], loansOpen)]),
     menu(null, [link('Курсы', '#/rates', 'more-rates', ['rate', 'green'])]),
     backupCard,
     menu('Настройки', [
@@ -153,6 +157,13 @@ export function renderMore({ view, isCurrent }) {
   getRecords().then((records) => {
     if (!isCurrent() || !records.some((record) => record.deleted_at)) return;
     backupCard.after(menu(null, [link('Удалённые', '#/deleted', 'more-deleted', ['trash', 'gray'])]));
+  }).catch(showError);
+
+  getView({ debts: true }).then((data) => {
+    const open = [...data.debts.loans.values()].filter((state) => state.open).length;
+    if (!isCurrent() || !open) return;
+    loansOpen.textContent = `${open} ${pluralRu(open, ['открытый', 'открытых', 'открытых'])}`;
+    loansOpen.hidden = false;
   }).catch(showError);
 
   // «Проверить» (SPEC §7.2) is the first card, only while something is unchecked.

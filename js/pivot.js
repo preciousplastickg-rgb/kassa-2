@@ -2,11 +2,12 @@
 // flatten turns live records into FlatRows with their measures, pivot adds them up,
 // matchRow is the one filter. Pure: no database, no DOM. Refs come in as a parameter
 // (js/refs.js makeRefs); nothing of ledger.js is imported. Money through money.js.
-import { allocatePayments } from './debts.js';
+import { allocatePayments, principalOf, splitKey, walletFlows } from './debts.js';
 import { addDays, commissionKgs, formatDate, monthName, monthOf, rateOn, splitKgs, toKgs } from './money.js';
 import { isIsoDate } from './settings-rules.js';
 
 const isLive = (record) => !record.deleted_at;
+const NO_LINES = Object.freeze([]);
 
 // kind_key → Excel «Вид» (SPEC §9.2). A supplier's refund of an advance is «Приход».
 export const KIND_LABELS = Object.freeze({
@@ -20,8 +21,13 @@ export const KIND_LABELS = Object.freeze({
 });
 
 // Numeric fields of a FlatRow that pivot can add up.
+// Stage 5 (plan §4.5): interest_amount / principal_amount (a repay's interest and principal
+// in the record currency), to_amount (what a move delivered), diff_amount (an imported
+// one-currency transfer: to_amount − amount), sold_amount / bought_amount (an exchange
+// between company wallets) — for «Деньги» (js/report-views.js) and the person card.
 export const MEASURES = Object.freeze([
   'amount', 'amount_kgs', 'in_kgs', 'out_kgs', 'cost_kgs', 'paid_kgs', 'nomove_kgs', 'fee_kgs', 'interest_kgs', 'in_amount', 'out_amount',
+  'interest_amount', 'principal_amount', 'to_amount', 'diff_amount', 'sold_amount', 'bought_amount',
 ]);
 
 export function kindKey(record) {
@@ -79,6 +85,15 @@ function baseRow(record, refs) {
     out_amount: null,
     out_currency: null,
     part: null,
+    interest_amount: 0,
+    principal_amount: 0,
+    to_amount: null,
+    diff_amount: 0,
+    sold_amount: 0,
+    sold_currency: null,
+    bought_amount: 0,
+    bought_currency: null,
+    money_lines: NO_LINES,
   };
 }
 
@@ -123,6 +138,7 @@ function partRows(record, refs, parts, debtsById, rows) {
       row.car_id = credit?.car_id ?? (sideOf(refs, record.wallet_id) === 'car' ? record.wallet_id : null);
       moneyOut(row, company, part.amount_kgs, part.amount, record.currency);
       row.paid_kgs = part.amount_kgs;
+      if (company) row.money_lines = ['pay'];
     } else {
       // Refund of an advance: money in, a minus in «Оплачено» without object.
       row.category_id = null;
@@ -130,6 +146,7 @@ function partRows(record, refs, parts, debtsById, rows) {
       row.object_id = null;
       moneyIn(row, company, part.amount_kgs, part.amount, record.currency);
       row.paid_kgs = -part.amount_kgs;
+      if (company) row.money_lines = ['refund'];
     }
     rows.push(row);
   });
@@ -148,6 +165,7 @@ function moveRow(record, refs, row) {
   const feeKgs = feeApplies ? commissionKgs({ amountKgs: kgs, amount, toAmount }) : 0;
   row.category_id = null;
   row.purpose_id = null;
+  row.to_amount = record.to_amount ?? null;
   const setFee = () => {
     row.fee_kgs = feeKgs;
     row.cost_kgs = feeKgs;
@@ -165,6 +183,19 @@ function moveRow(record, refs, row) {
       row.out_kgs = feeKgs;
       row.out_amount = fee;
       row.out_currency = record.currency;
+      row.money_lines = [`out:${row.category_id ?? 'none'}`];
+    }
+    if (!sameCurrency) {
+      // An exchange between company wallets (plan §4.5): «Обмен: продано» / «куплено».
+      row.sold_amount = amount;
+      row.sold_currency = record.currency;
+      row.bought_amount = toAmount;
+      row.bought_currency = toCurrency;
+      row.money_lines = ['sold', 'bought'];
+    } else if (!feeApplies && amount !== toAmount) {
+      // An imported uneven transfer has no fee (stage 3): «Разница переводов».
+      row.diff_amount = toAmount - amount;
+      row.money_lines = ['transfer_diff'];
     }
   } else if (fromSide === 'boss' && toSide === 'company') {
     // «Шеф дал»: what was received comes in; a fee is the boss's money, a cost all the same.
@@ -173,16 +204,19 @@ function moveRow(record, refs, row) {
     row.in_kgs = sameCurrency ? splitKgs(kgs, toAmount, amount) : kgs;
     row.in_amount = toAmount;
     row.in_currency = toCurrency;
+    row.money_lines = ['boss_in'];
   } else if (fromSide === 'company' && toSide === 'boss') {
     // «Вернули шефу»: everything sent goes out.
     setFee();
     row.out_kgs = kgs;
     row.out_amount = amount;
     row.out_currency = record.currency;
+    row.money_lines = ['boss_out'];
   } else if (fromSide === 'company' && toSide === 'car') {
     row.out_kgs = kgs;
     row.out_amount = amount;
     row.out_currency = record.currency;
+    row.money_lines = ['car_out'];
   } else if (fromSide === 'car' && toSide === 'company') {
     // Money for a car (SPEC §4.4 получено_kgs, разница_по_бартеру, §7.8).
     const car = refs.walletById.get(record.wallet_id)?.car ?? null;
@@ -195,6 +229,7 @@ function moveRow(record, refs, row) {
     row.in_kgs = received;
     row.in_amount = toAmount;
     row.in_currency = toCurrency;
+    row.money_lines = ['car_in'];
     row.cost_kgs = difference;
     row.paid_kgs = difference;
     if (car?.object_id) row.object_id = car.object_id;
@@ -209,13 +244,35 @@ function moveRow(record, refs, row) {
   }
 }
 
+// A repay's interest and principal in the record currency (plan §4.5): interest when the
+// record is in the loan currency, else its share of the amount by splitKgs (principal by
+// debts.principalOf: a legacy row without settle in another currency is all interest);
+// principal_amount = out_amount − interest_amount on a company wallet (outside it 0).
+// «Деньги» lines: out:<Проценты по займам> for the interest, repay for the principal.
+function repaySplit(record, refs, row, company, loanInterest) {
+  const amount = record.amount ?? 0;
+  const interest = Number.isSafeInteger(record.interest) ? record.interest : 0;
+  const loanCurrency = record.settle_currency ?? refs.loanById.get(record.loan_id)?.currency ?? record.currency;
+  if (loanCurrency === record.currency) row.interest_amount = interest;
+  else row.interest_amount = interest === 0 ? 0 : splitKgs(amount, interest, principalOf(record) + interest);
+  if (!company) return;
+  row.principal_amount = (row.out_amount ?? 0) - row.interest_amount;
+  const lines = [];
+  if (row.interest_amount !== 0) lines.push(`out:${loanInterest?.id ?? 'none'}`);
+  if (row.principal_amount !== 0) lines.push('repay');
+  if (lines.length) row.money_lines = lines;
+}
+
 // SPEC §9.1, §9.3. One FlatRow per live record; a pay or a refund: one per part of
 // allocatePayments (computed here when not given), key `${id}#${index}`.
 // FlatRow = { key, record, record_id, number, date, kind_label, kind_key, wallet_id, to_wallet_id, currency,
 //   to_currency, party_id, object_id, category_id, purpose_id, tag_ids, car_id, debt, amount, amount_kgs,
 //   in_kgs, out_kgs, cost_kgs, paid_kgs, nomove_kgs, fee_kgs, interest_kgs (integers, 0 when none),
 //   in_amount, in_currency, out_amount, out_currency (company money in its own currency, null when none),
-//   part: null | { debt_id, settle, index, count } }
+//   part: null | { debt_id, settle, index, count },
+//   stage 5 (plan §4.5): interest_amount, principal_amount, diff_amount, sold_amount, bought_amount (0 when
+//   none), to_amount (a move's, else null), sold_currency, bought_currency (null when none),
+//   money_lines: the «Деньги» line keys of the row (js/report-views.js; [] outside the company) }
 // category / purpose / object are those of the row (the measure table of the stage-3 plan, 4.6):
 // a pay part — the debt's; a supplier refund — the category of its «за что»; a fee — «Прочее ·
 // Банковские комиссии»; repay interest — «Проценты по займам»; money for a car — «Авто для бартера ·
@@ -227,6 +284,7 @@ export function flatten(records, refs, { allocation = null } = {}) {
     if (isLive(record) && (record.debt === 'credit' || record.debt === 'refund')) debtsById.set(record.id, record);
   }
   const loanInterest = refs.categoryByCode.out.get('loan_interest') ?? null;
+  const loanCategory = refs.categoryByCode.in.get('loan') ?? null;
   const rows = [];
   for (const record of records) {
     if (!isLive(record)) continue;
@@ -244,7 +302,10 @@ export function flatten(records, refs, { allocation = null } = {}) {
     if (record.kind === 'move') {
       moveRow(record, refs, row);
     } else if (code === 'opening') {
+      // No money moves; the «Деньги» line «Начальные остатки» (its list and foot, an out
+      // «Начальный остаток» — a minus — included).
       row.nomove_kgs = kgs;
+      if (company) row.money_lines = ['openings'];
     } else if (record.kind === 'out') {
       if (record.debt === 'credit') {
         row.cost_kgs = kgs;
@@ -256,12 +317,15 @@ export function flatten(records, refs, { allocation = null } = {}) {
         row.cost_kgs = interest;
         row.paid_kgs = interest;
         if (interest !== 0 && loanInterest) row.category_id = loanInterest.id;
+        repaySplit(record, refs, row, company, loanInterest);
       } else if (code === 'adjustment') {
         moneyOut(row, company, kgs, amount, record.currency);
+        if (company) row.money_lines = ['adjust'];
       } else if (company) {
         moneyOut(row, true, kgs, amount, record.currency);
         row.cost_kgs = kgs;
         row.paid_kgs = kgs;
+        row.money_lines = [`out:${row.category_id ?? 'none'}`];
       } else {
         // From «Шеф» or a car (or, malformed, without a wallet): a cost, paid, no money moved.
         row.cost_kgs = kgs;
@@ -270,6 +334,12 @@ export function flatten(records, refs, { allocation = null } = {}) {
       }
     } else {
       moneyIn(row, company, kgs, amount, record.currency);
+      if (company) {
+        // The record's OWN category: a «Возврат от поставщика» row carries the category of
+        // its «за что» in row.category_id, its line is still «Возврат от поставщика».
+        const own = record.debt === 'borrow' ? loanCategory?.id ?? record.category_id : record.category_id;
+        row.money_lines = code === 'adjustment' ? ['adjust'] : [`in:${own ?? 'none'}`];
+      }
       if (code === 'supplier_refund' && !record.debt) {
         row.cost_kgs = -kgs;
         row.paid_kgs = -kgs;
@@ -294,6 +364,12 @@ const DIMENSIONS = {
   currency: single('currency'),
   in_currency: single('in_currency'),
   out_currency: single('out_currency'),
+  to_currency: single('to_currency'),
+  sold_currency: single('sold_currency'),
+  bought_currency: single('bought_currency'),
+  // The «Деньги» lines of the row (a repay can have two). Never sum one measure over all
+  // its keys: each line has its own measure (lineMeasure).
+  money_line: { multi: true, keys: (row) => row.money_lines ?? NO_LINES },
   date: single('date'),
   kind: single('kind_key'),
   car: single('car_id'),
@@ -371,7 +447,8 @@ const sameOrNone = (filterValue, rowValue) => (filterValue === 'none' ? rowValue
 //   or to_wallet_id; currency matches currency or to_currency; car matches car_id or a car wallet on either
 //   side; noObject: object_id null; noPurpose: purpose_id null and kind_key in / out / credit. category
 //   matches the row's category_id OR the record's own (a supplier refund counts under the category of its
-//   «за что» and is still found under «Возврат от поставщика»). Journal, /records, objects and Excel all
+//   «за что» and is still found under «Возврат от поставщика»). Stage 5: loan — the record's loan_id; line —
+//   a «Деньги» line key in row.money_lines (lineMeasure gives its value). Journal, /records, objects and Excel all
 //   filter through here, so «SUM Расход, сом = журнал» holds for every filter (SPEC §9.1, example I).
 export function matchRow(row, filter) {
   if (!filter) return true;
@@ -395,6 +472,8 @@ export function matchRow(row, filter) {
     if (f.car === 'none' ? row.car_id != null : row.car_id !== f.car && row.wallet_id !== f.car && row.to_wallet_id !== f.car) return false;
   }
   if (given(f.kind) && row.kind_key !== f.kind) return false;
+  if (given(f.loan) && row.record?.loan_id !== f.loan) return false;
+  if (given(f.line) && !(row.money_lines ?? NO_LINES).includes(f.line)) return false;
   if (f.debt && row.debt !== 'credit') return false;
   // «Приход» / «Расход» of the journal totals (SPEC §9.3): the rows that make them up.
   if (f.flow === 'in' && row.in_amount === null) return false;
@@ -402,6 +481,106 @@ export function matchRow(row, filter) {
   if (f.noObject && row.object_id != null) return false;
   if (f.noPurpose && (row.purpose_id != null || !NO_PURPOSE_KINDS.has(row.kind_key))) return false;
   return true;
+}
+
+// «Деньги» lines ------------------------------------------------------------------------
+// The value of a line (js/report-views.js moneyView, the foot of a /records?line= list) is
+// Σ sign × measure by the currency dimension over the rows with that key — one pivot per
+// term (stage-5 plan §4.6). Signed: приход +, расход − (the line's effect on its currency).
+
+const IN_LINE = Object.freeze([{ measure: 'in_amount', sign: 1, currency: 'in_currency' }]);
+const OUT_WHOLE = Object.freeze([{ measure: 'out_amount', sign: -1, currency: 'out_currency' }]);
+const LINE_TERMS = Object.freeze({
+  refund: IN_LINE,
+  boss_in: IN_LINE,
+  car_in: IN_LINE,
+  pay: OUT_WHOLE,
+  boss_out: OUT_WHOLE,
+  car_out: OUT_WHOLE,
+  repay: Object.freeze([{ measure: 'principal_amount', sign: -1, currency: 'out_currency' }]),
+  transfer_diff: Object.freeze([{ measure: 'diff_amount', sign: 1, currency: 'currency' }]),
+  adjust: Object.freeze([
+    { measure: 'in_amount', sign: 1, currency: 'in_currency' },
+    { measure: 'out_amount', sign: -1, currency: 'out_currency' },
+  ]),
+  bought: Object.freeze([{ measure: 'bought_amount', sign: 1, currency: 'bought_currency' }]),
+  sold: Object.freeze([{ measure: 'sold_amount', sign: -1, currency: 'sold_currency' }]),
+});
+// out:* — a repay row counts only its interest there (its principal is the line repay).
+const OUT_LINE = Object.freeze([
+  { measure: 'out_amount', sign: -1, currency: 'out_currency' },
+  { measure: 'principal_amount', sign: 1, currency: 'out_currency' },
+]);
+const LINE_ID = /^(in|out):(none|[\w-]{1,64})$/;
+
+// «Начальные остатки» (company-side «Начальный остаток» records, in and out): its value is
+// not a sum of a measure — an opening sets the balance, so the line is walletFlows'
+// `openings` (opening sum − the balance before it, plan §4.4 A2); see lineByCurrency.
+const OPENINGS = 'openings';
+
+// The fixed keys of flatten's money_lines (besides in:<category id> and out:<category id>).
+export const MONEY_LINE_KEYS = Object.freeze([...Object.keys(LINE_TERMS), OPENINGS]);
+
+// Is `key` a «Деньги» line key flatten can put on a row?
+export function isMoneyLine(key) {
+  return typeof key === 'string' && (Object.hasOwn(LINE_TERMS, key) || key === OPENINGS || LINE_ID.test(key));
+}
+
+// «Начальные остатки» by currency: Σ walletFlows openings of the wallet × currency keys of
+// the opening rows matching `filter` (its from / to are the period). rows must be ALL the
+// flat rows (the balance before an opening needs every record), not only the matched ones.
+function openingsByCurrency(rows, filter) {
+  const spec = typeof filter === 'function' ? null : { ...(filter ?? {}), line: OPENINGS };
+  const test = spec ? (row) => matchRow(row, spec) : (row) => (row.money_lines ?? NO_LINES).includes(OPENINGS) && filter(row);
+  const keys = new Set();
+  const openingIds = new Set();
+  const records = new Map();
+  for (const row of rows) {
+    records.set(row.record_id, row.record);
+    if (!(row.money_lines ?? NO_LINES).includes(OPENINGS)) continue;
+    if (row.category_id) openingIds.add(row.category_id); // every opening, for the balances before
+    if (test(row)) keys.add(`${row.wallet_id}|${row.currency}`);
+  }
+  const result = new Map();
+  if (keys.size === 0) return result;
+  const flows = walletFlows([...records.values()], { from: spec?.from || null, to: spec?.to || null, openingIds });
+  for (const [key, flow] of flows) {
+    if (!keys.has(key) || !flow.openings) continue;
+    const { currency } = splitKey(key);
+    result.set(currency, (result.get(currency) ?? 0) + flow.openings);
+  }
+  for (const [currency, value] of result) if (value === 0) result.delete(currency);
+  return result;
+}
+
+// The terms of a line: [{ measure, sign, currency /* dimension */ }]; null for an unknown key.
+export function lineMeasure(key) {
+  if (typeof key !== 'string') return null;
+  if (Object.hasOwn(LINE_TERMS, key)) return LINE_TERMS[key];
+  const match = key.match(LINE_ID);
+  if (!match) return null;
+  return match[1] === 'in' ? IN_LINE : OUT_LINE;
+}
+
+// The value of line `key` by currency over the rows matching `filter` (FilterSpec or a
+// function; the line key itself is added). → Map currency → signed minor units (zeros out)
+// «Начальные остатки» ('openings'): rows must be all the flat rows; see openingsByCurrency.
+export function lineByCurrency(rows, key, filter = null) {
+  if (key === OPENINGS) return openingsByCurrency(rows, filter);
+  const terms = lineMeasure(key);
+  const result = new Map();
+  if (!terms) return result;
+  const test = typeof filter === 'function'
+    ? (row) => (row.money_lines ?? NO_LINES).includes(key) && filter(row)
+    : { ...(filter ?? {}), line: key };
+  for (const term of terms) {
+    for (const [currency, value] of pivot(rows, { cols: term.currency, filter: test, measure: term.measure }).byCol) {
+      if (currency === null) continue;
+      result.set(currency, (result.get(currency) ?? 0) + term.sign * value);
+    }
+  }
+  for (const [currency, value] of result) if (value === 0) result.delete(currency);
+  return result;
 }
 
 // Periods ------------------------------------------------------------------------------

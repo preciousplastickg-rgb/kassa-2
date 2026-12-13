@@ -100,3 +100,50 @@
 }
 .home-breakdown-sum { text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .home-breakdown-note { padding: 0 16px; font-size: 13px; color: var(--ink-2); }
+
+/* The head total of «Мы должны» / «Нам должны» is a link (to «Отчёты → Долги»). */
+a.home-block-total { flex: none; display: flex; align-items: center; justify-content: flex-end; white-space: nowrap; overflow-wrap: normal; }
+a.home-block-total.home-total-long { font-size: 15px; }
+/* A flex item drops a leading space, so the link keeps « ›» with a no-break space. */
+a.home-block-total::after { content: "\a0›"; }
+
+/* A folded block keeps the urgent visible: «просрочено: 2» under the title, red and in words. */
+.home-block-titles { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.home-block-urgent { font-size: 13px; font-weight: 600; color: var(--danger); }
+.home-block-urgent[hidden] { display: none; }
+
+/* «Мы должны», «Нам должны» (SPEC §6.1 «Блоки этапа 5»): a row is the name (up to two lines),
+   under it the sub and the amount; the button sits at the right of both, a sibling of the row.
+   At 360 px nothing leaves the row: the amount drops under the sub rather than being cut. */
+.owe-card { padding-top: 0; padding-bottom: 0; }
+.owe-item { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.owe-list > .owe-item + .owe-item { border-top: 1px solid var(--line); }
+.owe-row { flex: 1 1 auto; min-width: 0; min-height: 54px; padding: 8px 0; display: flex; flex-direction: column; justify-content: center; gap: 2px; color: var(--ink); }
+.owe-row:active { opacity: .6; }
+.owe-title {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.owe-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; min-width: 0; }
+.owe-sub { flex: 1 1 8em; min-width: 0; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
+.owe-overdue { color: var(--danger); font-weight: 600; }
+.owe-amount { flex: none; margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.owe-amount.owe-long { font-size: 14px; }
+.owe-button {
+  flex: none;
+  min-width: var(--tap);
+  max-width: 112px;
+  justify-content: center;
+  text-align: center;
+  line-height: 1.15;
+  padding: 4px 10px;
+  color: var(--accent-text);
+}
+.owe-button:active { opacity: .6; }
+.home-owe-all { flex: 1 1 auto; min-height: var(--tap); display: flex; align-items: center; color: var(--accent); font-weight: 600; font-size: 15px; }
+.home-owe-all:active { opacity: .6; }

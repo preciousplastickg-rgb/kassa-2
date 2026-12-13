@@ -2,20 +2,26 @@
 // links to its «кто» and object, «Изменить» / «Повторить» (what the stage-3 form edits),
 // «Удалить» with «Отменить», «Вернуть» for a deleted one, and «История» from audit_log.
 // «Начальный остаток» is corrected right here: сумма, дата, курс, заметка (plan D7).
+// Stage 5 (plan §5.4): a wallet opens its card (a car its records), «Кому» / «От кого» the
+// party card, «Заём» the loan card; «Погашено», «Основной долг», «в т. ч. проценты», «Отдать
+// до» and the debts a pay settled («Бетон от 05.11 — 50 000 сом», the FIFO of the store
+// view); «Удалить» and «Вернуть» warn of a minus they make (record-actions.js).
+import {
+  loanHref, openItemTitle, partyHref, pathOf, walletHref,
+} from '../card-links.js';
 import { onRecordsChanged } from '../changes.js';
 import { db } from '../db.js';
 import {
-  amountText, canEditInForm, formatStamp, historyText, kindLabel,
+  amountText, canEditInForm, formatStamp, historyText, kindLabel, partyLabel, termsText,
 } from '../describe.js';
+import { restoreRecord, undoUpdate, updateOpening } from '../ledger.js';
 import {
-  deleteRecord, restoreRecord, undoUpdate, updateOpening,
-} from '../ledger.js';
-import {
-  amountToTyping, currencyInfo, formatDate, formatMoney, formatRate, parseAmount, parseRate, rateOn,
+  amountToTyping, currencyInfo, formatDate, formatMoney, formatRate, parseAmount, parseRate, rateOn, todayIso,
 } from '../money.js';
 import { goBack, navigate } from '../nav.js';
+import { deleteChecked, restoreChecked, warningToast } from '../record-actions.js';
 import { signLabels } from '../start-draft.js';
-import { getRefs } from '../store.js';
+import { getRefs, getView } from '../store.js';
 import { openDateSheet } from '../ui/date-sheet.js';
 import { el } from '../ui/dom.js';
 import { formHead } from '../ui/form.js';
@@ -25,7 +31,7 @@ import { toast } from '../ui/toast.js';
 import { notFoundScreen, showError } from './dir-list.js';
 import { tabRoot } from './journal.js';
 
-const TABS = new Set(['home', 'journal', 'objects', 'more']);
+const TABS = new Set(['home', 'journal', 'objects', 'reports', 'more']);
 // Fields of a record that point at directory rows, for the names of merged-away rows.
 const FIELD_TABLES = {
   party_id: 'parties', purpose_id: 'purposes', tag_ids: 'tags', wallet_id: 'wallets', to_wallet_id: 'wallets',
@@ -116,12 +122,23 @@ export function renderRecord({ view, params, isCurrent }) {
       return;
     }
     audits.sort(byAt);
-    const lost = await lostNamesOf(audits, refs);
+    const [lost, parts] = await Promise.all([lostNamesOf(audits, refs), payParts(record)]);
     if (!isCurrent() || leaving) return;
     const top = shown ? view.scrollTop : 0;
-    draw(record, refs, audits, lost);
+    draw(record, refs, audits, lost, parts);
     if (shown) view.scrollTop = top;
     shown = true;
+  }
+
+  // The debts a live pay settled (FIFO of the store view): [{ debt_id|null, settle, credit }].
+  async function payParts(record) {
+    if (record.debt !== 'pay' || record.deleted_at) return [];
+    const data = await getView({ debts: true });
+    const list = data.allocation?.parts?.get(record.id) ?? [];
+    const ids = list.map((part) => part.debt_id).filter(Boolean);
+    const credits = ids.length ? await db.records.bulkGet(ids) : [];
+    const byId = new Map(credits.filter(Boolean).map((row) => [row.id, row]));
+    return list.map((part) => ({ ...part, credit: part.debt_id ? byId.get(part.debt_id) ?? null : null }));
   }
 
   function fact(field, label, value, { onClick = null, testid = null, empty = false } = {}) {
@@ -214,13 +231,13 @@ export function renderRecord({ view, params, isCurrent }) {
     return facts;
   }
 
-  function recordFacts(record, refs) {
+  function recordFacts(record, refs, parts = []) {
     const facts = [fact('date', 'Дата', formatDate(record.date))];
     const wallet = (walletId) => refs.walletById.get(walletId)?.name ?? '—';
-    // A wallet opens its records, as on Главная «Деньги» (a tap on an entity opens it).
+    // A wallet opens its card (a car its records), as on Главная «Деньги» (plan §5.4, D1).
     const walletFact = (field, label, walletId) => (refs.walletById.has(walletId)
       ? fact(field, label, wallet(walletId), {
-        testid: `record-${field}`, onClick: () => navigate(`/records?wallet=${walletId}&period=all&tab=${tab}`),
+        testid: `record-${field}`, onClick: () => navigate(pathOf(walletHref(refs.walletById.get(walletId), tab))),
       })
       : fact(field, label, wallet(walletId)));
     if (record.kind === 'move') {
@@ -236,9 +253,10 @@ export function renderRecord({ view, params, isCurrent }) {
     if (party) {
       const partyTitle = record.kind === 'in' ? 'От кого' : record.kind === 'out' ? 'Кому' : 'Кому и от кого';
       facts.push(fact('party', partyTitle, party.name, {
-        testid: 'record-party', onClick: () => navigate(`/records?party=${party.id}&period=all&tab=${tab}`),
+        testid: 'record-party', onClick: () => navigate(pathOf(partyHref(party.id, tab))),
       }));
     }
+    facts.push(...debtFacts(record, refs, parts));
     const object = record.object_id ? refs.objectById.get(record.object_id) : null;
     if (object) {
       facts.push(fact('object', 'Объект', object.name, {
@@ -258,11 +276,48 @@ export function renderRecord({ view, params, isCurrent }) {
     return facts;
   }
 
-  function draw(record, refs, audits, lost) {
+  // Stage-5 facts of a debt record: «Погашено» (another currency), «Заём», «Основной долг»,
+  // «в т. ч. проценты», «Отдать до», and what a pay settled.
+  function debtFacts(record, refs, parts) {
+    const facts = [];
+    const settleCurrency = record.settle_currency ?? record.currency;
+    if ((record.debt === 'pay' || record.debt === 'refund') && settleCurrency !== record.currency && Number.isSafeInteger(record.settle)) {
+      facts.push(fact('settle', 'Погашено', formatMoney(record.settle, settleCurrency)));
+    }
+    const loan = record.loan_id ? refs.loanById.get(record.loan_id) : null;
+    if (loan) {
+      const lender = refs.partyById.get(loan.party_id)?.name;
+      const text = `${lender ? `${partyLabel(lender)} · ` : ''}${termsText(loan)}`;
+      facts.push(loan.deleted_at
+        ? fact('loan', 'Заём', text)
+        : fact('loan', 'Заём', text, { testid: 'record-loan', onClick: () => navigate(pathOf(loanHref(loan.id, tab))) }));
+    }
+    if (record.debt === 'repay') {
+      const loanCurrency = settleCurrency;
+      if (Number.isSafeInteger(record.settle) && record.settle > 0) facts.push(fact('principal', 'Основной долг', formatMoney(record.settle, loanCurrency)));
+      if ((record.interest ?? 0) > 0) facts.push(fact('interest', 'в т. ч. проценты', formatMoney(record.interest, loanCurrency)));
+    }
+    if (record.due_date) facts.push(fact('due', 'Отдать до', formatDate(record.due_date)));
+    const today = todayIso();
+    for (const part of parts) {
+      const amount = formatMoney(part.settle ?? part.amount ?? 0, settleCurrency);
+      if (!part.debt_id) {
+        facts.push(fact('part', 'Оплачено', `аванс — ${amount}`, { testid: 'record-part' }));
+        continue;
+      }
+      const label = openItemTitle({ date: part.credit?.date ?? '' }, part.credit, refs, today);
+      facts.push(fact('part', 'Оплачено', `${label} — ${amount}`, {
+        testid: 'record-part', onClick: () => navigate(`/record?id=${encodeURIComponent(part.debt_id)}&tab=${tab}`),
+      }));
+    }
+    return facts;
+  }
+
+  function draw(record, refs, audits, lost, parts = []) {
     const opening = refs.categoryById.get(record.category_id)?.code === 'opening';
     const deleted = Boolean(record.deleted_at);
     // A deleted opening is not corrected (the ledger would refuse): plain facts until «Вернуть».
-    const facts = opening && !deleted ? openingFacts(record, refs) : recordFacts(record, refs);
+    const facts = opening && !deleted ? openingFacts(record, refs) : recordFacts(record, refs, parts);
     if (record.created_at) facts.push(fact('created', 'Записана', formatStamp(record.created_at)));
     if (record.updated_at && record.updated_at !== record.created_at) facts.push(fact('updated', 'Изменена', formatStamp(record.updated_at)));
 
@@ -270,8 +325,8 @@ export function renderRecord({ view, params, isCurrent }) {
     if (deleted) {
       actions.push(action('record-restore', 'Вернуть', async () => {
         try {
-          const back = await restoreRecord(record.id);
-          toast(`Возвращено: № ${back.number}`);
+          const { record: back, warnings } = await restoreChecked(record.id);
+          toast(warningToast(`Возвращено: № ${back.number}`, warnings));
         } catch (error) {
           showError(error);
         }
@@ -282,15 +337,16 @@ export function renderRecord({ view, params, isCurrent }) {
         actions.push(action('record-repeat', 'Повторить', () => navigate(`/new?repeat=${record.id}`)));
       }
       actions.push(action('record-delete', 'Удалить', async () => {
+        let warnings;
         try {
-          await deleteRecord(record.id);
+          ({ warnings } = await deleteChecked(record.id));
         } catch (error) {
           showError(error);
           return;
         }
         leaving = true;
         goBack(root);
-        toast('Удалено', { actionLabel: 'Отменить', onAction: () => restoreRecord(record.id).catch(showError) });
+        toast(warningToast('Удалено', warnings), { actionLabel: 'Отменить', onAction: () => restoreRecord(record.id).catch(showError) });
       }, { danger: true }));
     }
 

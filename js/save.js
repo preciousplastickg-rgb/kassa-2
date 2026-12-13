@@ -27,11 +27,13 @@ async function takeOrAddPerson(name) {
 const named = (entry) => Boolean(cleanName(entry?.name));
 
 // draft: RecordDraft (stage-3 plan 4.0) with optional new_names { party?: { name },
-// purpose?: { name, category_id }, tags?: [{ name }], person?: { name } }. Pending names
-// first, their ids go into the draft, then saveRecord (new) or updateRecord (draft.id).
-// After the commit: recordsChanged([record.id]).
-// → { record, before /* edit only */, created: { party, purpose, tags, person }, warnings }
-export async function saveDraft(draft, { today = todayIso(), balanceAt = null } = {}) {
+// purpose?: { name, category_id }, tags?: [{ name }], person?: { name } } and, for a
+// borrow that opens a loan, new_loan (ledger.js saveRecord). Pending names first, their
+// ids go into the draft, then saveRecord (new) or updateRecord (draft.id). opts.balanceAt
+// and opts.debtAt feed the minus / advance / overpay warnings (ledger.js checkRecord).
+// After the commit: recordsChanged([record.id]) — record ids only, never a loan id.
+// → { record, before /* edit only */, created: { party, purpose, tags, person }, loan /* new loan or null */, warnings }
+export async function saveDraft(draft, { today = todayIso(), balanceAt = null, debtAt = null } = {}) {
   let result;
   try {
     result = await db.transaction('rw', RECORD_TABLES, async () => {
@@ -56,9 +58,11 @@ export async function saveDraft(draft, { today = todayIso(), balanceAt = null } 
         created.person = await takeOrAddPerson(names.person.name);
         next.to_wallet_id = created.person.id;
       }
-      const options = { today, balanceAt };
+      const options = { today, balanceAt, debtAt };
       const saved = next.id ? await updateRecord(next.id, next, options) : await saveRecord(next, options);
-      return { record: saved.record, before: saved.before ?? null, created, warnings: saved.warnings ?? [] };
+      return {
+        record: saved.record, before: saved.before ?? null, created, loan: saved.loan ?? null, warnings: saved.warnings ?? [],
+      };
     });
   } catch (error) {
     throw toLedgerError(error);

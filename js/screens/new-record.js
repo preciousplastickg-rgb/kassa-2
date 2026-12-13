@@ -7,27 +7,46 @@
 // SPEC §7.2 come live from ledger.js checkRecord: refusals in «Сохранить», warnings as
 // lines above it. The ranking of chips is js/form-chips.js.
 //
+// Stage 5 (SPEC §6.2 «Этап 5», stage-5 plan §5.2): the debt modes — «Оплата долга»
+// (out·pay), «Возврат займа» (out·repay), «Возврат аванса» (in·refund), «Заём» (in·borrow,
+// an existing loan or a new one written with the record) —, «Отдать до» of a credit and a
+// new loan, «Вернули шефу» in «Перевод», the hints «Оплатить долг» / «Вернуть заём» under
+// «Кому», and the presets of `/new?draft=pay|refund|repay|borrow|rest|payback|boss`
+// (js/drafts.js over the store view), `/new?wallet=`, `/new?party=`, `/new?kind=give&to=`,
+// `/new?kind=move&from=` and `/new?date=`. The mode card (who, the debt, «Весь долг»)
+// sits between the header and the amount. Card numbers are the pair / the loan at the
+// END of the record's date, without the edited record (the same numbers as the ledger's
+// advance / overpay warnings, which get debtAt from the store's records).
+//
 // Layout: header (✕ · «Оплачено | В долг» · date, then the four kinds), the amount
 // with currency chips and the wallet chip, the chips of the kind (Недавние and Кто
 // for an expense), then the details card; at the bottom a dock with the own keypad
 // (open on entry), the warnings and «Сохранить», always visible. A chip tap folds the
 // keypad, a tap on an amount opens it for that amount.
 import { PURPOSE_CODES, SERVICE_CATEGORY_CODES, db } from '../db.js';
-import { balanceAt as balanceOf } from '../debts.js';
-import { canEditInForm, partyLabel, toastText } from '../describe.js';
+import {
+  balanceAt as balanceOf, loanPrincipalAt, pairDebtAt, supplierDebts, supplierState,
+} from '../debts.js';
+import {
+  canEditInForm, parseRatePercent, partyLabel, termsText, toastText,
+} from '../describe.js';
 import {
   BOSS_SOURCE_LABEL, addCar, addFromForm, archivedElsewhereText, bossSourceTaken, carMovedText, chipTakenText, chipTwin, movePurpose,
 } from '../dict.js';
 import {
+  DRAFT_EMPTY, DRAFT_KINDS, DRAFT_TYPES, draftPreset,
+} from '../drafts.js';
+import {
   BOSS_SOURCE, WINDOW_MS, buildDraft, currencyCodes, defaultSource, defaultWallet, formFromRecord, frequentKeys, recentCombos,
-  recentKeys, sourceCategories, tagIds, typedValues, whoIds,
+  recentKeys, repayInLoanCurrency, sourceCategories, tagIds, typedAmount, typedValues, whoIds,
 } from '../form-chips.js';
 import {
-  LedgerError, checkRecord, deleteRecord, toLedgerError, undoUpdate,
+  LedgerError, checkRecord, deleteRecord, isIsoDate, toLedgerError, undoUpdate,
 } from '../ledger.js';
+import { loanState, loanStates } from '../loans.js';
 import {
   CURRENCIES, RATE_ONE, addDays, amountInWords, computeRates, currencyInfo, daysBetween, formatDate, formatMoney, formatRate, parseAmount,
-  parseRate, rateOn, todayIso,
+  parseRate, rateOn, toKgs, todayIso,
 } from '../money.js';
 import {
   LIMITS, cleanName, findSimilar, normalizeName, normalizeParty, shortName, splitPurpose,
@@ -35,8 +54,9 @@ import {
 import { goBack } from '../nav.js';
 import { makeRefs } from '../refs.js';
 import { saveDraft } from '../save.js';
-import { getRecords } from '../store.js';
+import { getRecords, getView } from '../store.js';
 import { openDateSheet as pickDate } from '../ui/date-sheet.js';
+import { openDueSheet } from '../ui/due-sheet.js';
 import { chip, chipGroup, fitRows, groupAction, moreChip } from '../ui/chips.js';
 import { el } from '../ui/dom.js';
 import { backButton } from '../ui/form.js';
@@ -86,7 +106,22 @@ const CHEVRON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6
 const symbolOf = (code) => currencyInfo(code)?.symbol ?? code;
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.name.localeCompare(b.name, 'ru');
 const byName = (a, b) => a.name.localeCompare(b.name, 'ru');
-const KEYPAD_FIELDS = new Set(['amount', 'rate', 'to_amount']);
+// Amounts the keypad types (stage 5: «Погашено в валюте долга», «Основной долг», «в т. ч.
+// проценты», a new loan's rate in % and «Сверху»).
+const KEYPAD_FIELDS = new Set(['amount', 'rate', 'to_amount', 'settle', 'principal', 'interest', 'rate_percent', 'fixed_amount']);
+const EMPTY_TYPED = Object.freeze({
+  amount: '', to_amount: '', qty: '', rate: '', settle: '', principal: '', interest: '', rate_percent: '', fixed_amount: '',
+});
+// Stage 5 (plan §5.2).
+const DEBT_ITEMS = 3; // open debts on the pay card, then «и ещё N»
+const LENDER_CHIPS = 5;
+const NEW_LOAN = Object.freeze({ interest: 'none', accrual: 'days', due_date: null });
+const ACCRUAL_HINT = {
+  days: 'по дням — месяц считается за 30 дней',
+  months: 'по месяцам — ставка за каждый месяц от даты займа',
+};
+const SUPPLIER_DEBTS = new Set(['credit', 'pay', 'refund']);
+const pairCurrencyOf = (record) => (record.debt === 'credit' ? record.currency : record.settle_currency ?? record.currency);
 
 export function renderNewRecord({ view, params, isCurrent }) {
   // The toast of the screen below (the last save's «№ 512 · … · Отменить») would lie over
@@ -98,18 +133,44 @@ export function renderNewRecord({ view, params, isCurrent }) {
   const mode = editId ? 'edit' : repeatId ? 'repeat' : 'new';
   const presetObject = mode === 'new' ? params?.get('object') || null : null;
   const presetCategory = mode === 'new' ? params?.get('category') || null : null;
+  // Stage 5 presets (plan §5.2): a debt action (`draft=` with party, currency, loan,
+  // person), an expense from a wallet or to a party, a give to a person, a move from a
+  // wallet, any of them on a past date.
+  const asked = (key) => (mode === 'new' ? params?.get(key) || null : null);
+  const draftType = DRAFT_TYPES.includes(asked('draft')) && !presetObject && !presetCategory ? asked('draft') : null;
+  const paramParty = asked('party');
+  const paramCurrency = CURRENCIES.some((row) => row.code === asked('currency')) ? asked('currency') : null;
+  const paramLoan = asked('loan');
+  const paramPerson = asked('person');
+  const paramWallet = asked('wallet');
+  const paramTo = asked('to');
+  const paramFrom = asked('from');
+  const paramDate = isIsoDate(asked('date')) && asked('date') <= today ? asked('date') : null;
   const askedKind = params?.get('kind');
   const state = {
-    kind: KINDS.some((kind) => kind.key === askedKind) && !presetObject && !presetCategory ? askedKind : 'out',
+    kind: draftType ? DRAFT_KINDS[draftType]
+      : KINDS.some((kind) => kind.key === askedKind) && !presetObject && !presetCategory ? askedKind : 'out',
     debt: false,
-    date: today,
-    typed: { amount: '', to_amount: '', qty: '', rate: '' },
+    // Stage 5: 'pay' | 'refund' | 'borrow' | 'repay' | null (a credit stays `debt`).
+    debtKind: ['pay', 'refund', 'borrow', 'repay'].includes(draftType) ? draftType : null,
+    // The debt's currency: the pair of a pay / refund, the loan's of a repay.
+    settle_currency: null,
+    loan_id: null,
+    // A borrow that opens a loan: its terms ({ interest, accrual, due_date }), else null.
+    newLoan: null,
+    // «Отдать до» of a credit.
+    due_date: null,
+    // «в т. ч. проценты» typed (or kept from the record): no longer follows the date.
+    interestTyped: false,
+    date: paramDate ?? today,
+    typed: { ...EMPTY_TYPED },
     // The rate was typed on the keypad in this form session: only then is it written to
     // «Курсы» (plan 4.2.1). A record's own rate shown for an edit is not.
     rateTyped: false,
     target: 'amount',
     // An edit and «Повторить» come with the amount: the keypad starts folded (one tap to save).
-    keypadOpen: mode === 'new',
+    // A draft opens it (or not) when its numbers are in; «Заём» has no amount to wait for.
+    keypadOpen: mode === 'new' && (!draftType || draftType === 'borrow'),
     currency: 'KGS',
     to_currency: 'KGS',
     wallet_id: null,
@@ -152,6 +213,19 @@ export function renderNewRecord({ view, params, isCurrent }) {
   let saving = false;
   let storeRecords = null; // every record (js/store.js) for the minus warning; null until read
   const balances = new Map(); // balance memo by wallet × currency × date (plan §3)
+  // Numbers from the store's records (pair debts, loan states, debtAt), remembered until
+  // they are read again (stage 5).
+  const derived = new Map();
+  // A `draft=` preset waits for the store view (its numbers); the window shows at once.
+  let drafting = Boolean(draftType);
+  // An edit or «Повторить» of a repay that has interest: «в т. ч. проценты» stays shown
+  // even for a loan «Без процентов» (an imported repay, stage-5 plan §9).
+  let keepInterest = false;
+  // «Изменить» of a repay migrated from 1.7.x (SPEC §11): «в т. ч. проценты» stays shown for
+  // the whole edit, whichever loan is picked (enterRepay resets keepInterest, not this).
+  let migratedEdit = false;
+  let editRecord = null; // the stored record of «Изменить» (checkRecord: only new interest warns)
+  let editLoanId = null; // the loan of the record being edited (its loan-line says so)
 
   // Skeleton first: the window shows at once, the chips fill in when the data is read.
   const modeBox = el('div', { class: 'nr-mode-slot' });
@@ -160,6 +234,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
   const head = el('header', { class: 'nr-head' },
     el('div', { class: 'nr-top' }, backButton('#/', { modal: true }), modeBox, dateButton),
     kindsBar);
+  // The card of a debt mode (who, the debt, «Весь долг»), between the header and the amount.
+  const cardBox = el('div', { class: 'nr-debt-slot' });
   const moneyBlock = el('section', { class: 'nr-money', 'aria-label': 'Сумма' });
   const quick = el('div', { class: 'nr-quick' });
   const details = el('div', { class: 'nr-details' });
@@ -193,30 +269,58 @@ export function renderNewRecord({ view, params, isCurrent }) {
   const saveButton = el('button', { class: 'button button-primary button-save nr-save', type: 'button', 'data-testid': 'save', onClick: save });
   const dock = el('div', { class: 'nr-dock' }, keypad, warningsBox, saveButton);
   if (mode === 'edit') view.dataset.mode = 'edit';
-  view.replaceChildren(head, moneyBlock, quick, details, dock);
+  view.replaceChildren(head, cardBox, moneyBlock, quick, details, dock);
   attachKindSwipe();
   renderAll();
 
-  loadRefs().then((loaded) => {
-    if (!isCurrent()) return;
+  // A draft reads the store view with the debts (its numbers, < 1 s, plan §6).
+  const viewJob = draftType ? getView({ debts: true, today }) : null;
+
+  const refsJob = loadRefs().then((loaded) => {
+    if (!isCurrent()) return false;
     refs = loaded;
-    if (mode !== 'new' && !applyRecord(loaded.record)) return;
+    if (mode !== 'new' && !applyRecord(loaded.record)) return false;
     waiting = false;
-    applyPresets();
+    // Defaults first: a preset's wallet or party (with its last expense's wallet) wins.
     applyKindDefaults();
+    applyPresets();
     renderAll();
+    return true;
   }).catch((error) => {
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
     toast(`Не получилось открыть: ${error?.message ?? String(error)}`);
+    return false;
   });
 
-  // The store's records (all of them) for the minus warning; «Сохранить» never waits for it.
-  getRecords().then((list) => {
+  if (viewJob) {
+    Promise.all([refsJob, viewJob]).then(([ready, store]) => {
+      if (!isCurrent() || !ready) return;
+      storeRecords = store.records;
+      balances.clear();
+      derived.clear();
+      applyDraft(store);
+      renderAll();
+    }).catch((error) => {
+      if (!isCurrent()) return;
+      drafting = false;
+      if (refs) {
+        leaveDraft();
+        renderAll();
+      }
+      toast(`Не получилось посчитать: ${error?.message ?? String(error)}`);
+    });
+  }
+
+  // The store's records (all of them) for the minus, advance and overpay warnings and the
+  // debt cards; «Сохранить» never waits for them.
+  (viewJob ? viewJob.then((store) => store.records) : getRecords()).then((list) => {
+    if (storeRecords === list) return; // the draft took them already
     storeRecords = list;
     balances.clear();
-    if (!isCurrent()) return;
-    renderDock();
-    fit();
+    derived.clear();
+    if (!isCurrent() || !refs || waiting) return;
+    syncInterest();
+    renderAll();
   }).catch(() => {});
 
   // Hardware keys type too (a Mac, the tests); never while a field or sheet has them.
@@ -324,6 +428,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
       // Incomes of the shown source chips (a borrow carries «Заём», a refund of an advance none).
       incomes: live.filter((row) => row.kind === 'in' && row.debt !== 'refund' && sourceIds.has(row.category_id)),
       bossIns: live.filter((row) => row.kind === 'move' && boss && row.wallet_id === boss.id),
+      // Stage 5: «Заём» (set by a borrow only) and «Возврат от поставщика» (a refund's source).
+      loanCategory: categories.find((row) => row.kind === 'in' && row.code === 'loan' && !row.archived) ?? null,
+      refundCategory: categories.find((row) => row.kind === 'in' && row.code === 'supplier_refund') ?? null,
+      borrows: live.filter((row) => row.kind === 'in' && row.debt === 'borrow'),
       gives: live.filter((row) => row.kind === 'move' && isPerson(row.to_wallet_id) && !isCar(row.wallet_id)),
       moves: live.filter((row) => row.kind === 'move' && !isCar(row.wallet_id) && !isCar(row.to_wallet_id)
         && !(boss && row.wallet_id === boss.id) && !isPerson(row.to_wallet_id)),
@@ -343,8 +451,16 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (!canEditInForm(record, refs.all)) return leave(mode === 'edit' ? 'Эту запись форма пока не меняет' : 'Такую запись форма пока не повторяет');
     const fields = formFromRecord(record, refs.all, { mode, today, rateOnDate: rateRowOn });
     Object.assign(state, fields, {
-      typed: { ...fields.typed }, walletManual: true, categoryManual: Boolean(fields.category_id), keypadOpen: false, target: 'amount',
+      typed: { ...EMPTY_TYPED, ...fields.typed }, walletManual: true, categoryManual: Boolean(fields.category_id), keypadOpen: false, target: 'amount',
     });
+    // «в т. ч. проценты» stays for a repay that has interest, and in «Изменить» of a repay
+    // migrated from 1.7.x, whose interest may sit inside the amount (SPEC §11, §6.2).
+    keepInterest = record.debt === 'repay' && Number.isSafeInteger(record.interest) && record.interest > 0;
+    migratedEdit = mode === 'edit' && record.debt === 'repay' && record.import_ref?.table === 'transactions';
+    if (mode === 'edit') {
+      editLoanId = record.loan_id ?? null;
+      editRecord = record;
+    }
     noteInput.value = state.note;
     // A debt has no wallet: «Оплачено» then starts from the last one used.
     if (!state.wallet_id) state.wallet_id = defaultWallet(refs.expenses, usable) ?? refs.wallets.find((row) => row.kind === 'money')?.id ?? null;
@@ -352,7 +468,28 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   // `/new?object=` and `/new?category=`: an expense with that object or category.
+  // Stage 5: `/new?wallet=` an expense from that wallet, `/new?party=` an expense to that
+  // party, `/new?kind=give&to=` a give to that person, `/new?kind=move&from=` a move from
+  // that wallet; a draft shows its kind, mode and who at once (its numbers come later).
   function applyPresets() {
+    if (draftType) {
+      startDraft();
+      return;
+    }
+    const given = (id) => {
+      const row = wallet(id);
+      return row && row.kind !== 'car' ? row : null;
+    };
+    if (state.kind === 'out' && given(paramWallet)) {
+      state.wallet_id = paramWallet;
+      state.walletManual = true;
+    }
+    if (state.kind === 'move' && given(paramFrom)) {
+      state.wallet_id = paramFrom;
+      state.walletManual = true;
+    }
+    if (state.kind === 'give' && given(paramTo)?.kind === 'person' && !given(paramTo).boss) state.to_wallet_id = paramTo;
+    if (state.kind === 'out' && paramParty && party(paramParty)) applyParty(paramParty);
     if (presetObject && object(presetObject)) {
       state.object_id = presetObject;
       state.objectManual = presetObject;
@@ -363,6 +500,92 @@ export function renderNewRecord({ view, params, isCurrent }) {
       state.categoryManual = true;
       if (preset.object_rule === 'hidden' || preset.car_field) state.object_id = null;
     }
+  }
+
+  // `/new?draft=`, before the store has answered: the kind, the mode and who (party,
+  // loan, person, «Шеф») from the directories, so the window shows what it is at once.
+  function startDraft() {
+    const who = paramParty && party(paramParty) ? paramParty : null;
+    const currency = paramCurrency ?? 'KGS';
+    if (draftType === 'pay' || draftType === 'refund') {
+      Object.assign(state, {
+        debtKind: draftType, party_id: who, currency, settle_currency: currency, source: draftType === 'refund' ? refs.refundCategory?.id ?? null : null,
+      });
+      return;
+    }
+    if (draftType === 'repay' || draftType === 'borrow') {
+      const loan = paramLoan ? refs.all.loanById.get(paramLoan) ?? null : null;
+      Object.assign(state, {
+        debtKind: draftType,
+        loan_id: loan?.id ?? null,
+        party_id: loan?.party_id ?? null,
+        currency: loan?.currency ?? state.currency,
+        settle_currency: draftType === 'repay' ? loan?.currency ?? null : null,
+        source: draftType === 'borrow' ? refs.loanCategory?.id ?? null : null,
+      });
+      return;
+    }
+    const person = wallet(paramPerson)?.kind === 'person' && !wallet(paramPerson).boss ? paramPerson : null;
+    Object.assign(state, { currency, to_currency: currency });
+    if (draftType === 'rest' && person) Object.assign(state, { wallet_id: person, walletManual: true });
+    if (draftType === 'payback' && person) state.to_wallet_id = person;
+    if (draftType === 'boss' && refs.boss) state.to_wallet_id = refs.boss.id;
+  }
+
+  // The store view is in: the preset of js/drafts.js fills the form (plan §3.7). A filled
+  // amount starts with the keypad folded (the mode card, «Весь долг» and «Сохранить» in
+  // view); else it opens on the first empty money field.
+  function applyDraft(store) {
+    drafting = false;
+    const preset = draftPreset(store, draftType, {
+      partyId: paramParty, currency: paramCurrency, loanId: paramLoan, personId: paramPerson, today, date: state.date,
+    });
+    if (!preset) {
+      leaveDraft();
+      renderAll();
+      toast(DRAFT_EMPTY[draftType]);
+      return;
+    }
+    const typedBefore = state.typed.amount;
+    const fields = formFromRecord(preset, refs.all, { mode: 'new', today, rateOnDate: rateRowOn });
+    Object.assign(state, fields, {
+      typed: { ...EMPTY_TYPED, ...fields.typed }, walletManual: true, categoryManual: false, target: 'amount', flash: null,
+    });
+    if (!state.typed.amount && typedBefore && preset.amount === null) state.typed.amount = typedBefore;
+    if (!usable(state.wallet_id) && !wallet(state.wallet_id)?.boss) {
+      state.walletManual = false;
+      applyKindDefaults();
+    }
+    const filled = state.debtKind === 'repay' ? Boolean(state.typed.interest) : Boolean(state.typed.amount);
+    // A borrow's amount typed while the view was read: the keypad stays under the finger.
+    state.keypadOpen = !filled || (preset.amount === null && Boolean(typedBefore));
+    if (!filled) state.target = state.debtKind === 'repay' && repayInLoanCurrency(state) ? 'principal' : 'amount';
+  }
+
+  // Nothing to pay or return (or the view could not be read): a plain new record of that
+  // kind — an expense to that party for «Оплатить».
+  function leaveDraft() {
+    clearDebt();
+    state.keypadOpen = true;
+    state.target = 'amount';
+    if (state.kind === 'in') {
+      state.source = null;
+      applyKindDefaults();
+    } else if (state.kind === 'out') {
+      state.party_id = null;
+      if (draftType === 'pay' && paramParty && party(paramParty)) applyParty(paramParty);
+    }
+  }
+
+  // Leaves every debt mode: a plain record of the kind (the fields the mode typed go).
+  function clearDebt() {
+    Object.assign(state, {
+      debtKind: null, settle_currency: null, loan_id: null, newLoan: null, interestTyped: false,
+    });
+    Object.assign(state.typed, {
+      settle: '', principal: '', interest: '', rate_percent: '', fixed_amount: '',
+    });
+    keepInterest = false;
   }
 
   function wallet(id) { return refs?.walletById.get(id) ?? null; }
@@ -406,7 +629,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // Derived values ------------------------------------------------------------------
 
-  function amountMinor() { return parseAmount(state.typed.amount) ?? 0; }
+  // A repay in the loan's currency: the amount is «Основной долг» + «в т. ч. проценты».
+  function amountMinor() {
+    if (state.debtKind === 'repay' && repayInLoanCurrency(state)) return partMinor('principal') + partMinor('interest');
+    return parseAmount(state.typed.amount) ?? 0;
+  }
+  function partMinor(field) { return parseAmount(state.typed[field]) ?? 0; }
   function isMove() { return state.kind === 'move'; }
   function isExchange() { return isMove() && state.to_currency !== state.currency; }
   function sameCurrencyMove() { return isMove() && !isExchange(); }
@@ -441,6 +669,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // What is still missing for «Сохранить» (SPEC §7.2 «Нельзя сохранить», the form part).
   function missing() {
+    if (state.debtKind) return missingDebt();
     if (!(amountMinor() > 0)) return { field: 'amount', hint: 'Введите сумму' };
     if (state.kind === 'out') {
       const cat = category();
@@ -462,6 +691,29 @@ export function renderNewRecord({ view, params, isCurrent }) {
       if (state.wallet_id === state.to_wallet_id && !isExchange()) return { field: 'to_wallet', hint: 'Откуда и куда совпадают' };
       if (!(toAmountMinor() > 0)) return { field: 'to_amount', hint: 'Введите, сколько получено' };
     }
+    if (needsRate() && !rateInfo().rate) return { field: 'rate', hint: 'Введите курс' };
+    return null;
+  }
+
+  // The same for the debt modes (stage-5 plan §3.1: the messages of ledger.js).
+  function missingDebt() {
+    const kind = state.debtKind;
+    if (kind === 'repay') {
+      if (!state.loan_id) return { field: 'loan', hint: 'Выберите заём' };
+      if (!repayInLoanCurrency(state) && !(amountMinor() > 0)) return { field: 'amount', hint: 'Введите сумму' };
+      if (!(partMinor('principal') + partMinor('interest') > 0)) return { field: 'principal', hint: 'Введите основной долг или проценты' };
+    } else {
+      if (!(amountMinor() > 0)) return { field: 'amount', hint: 'Введите сумму' };
+      if (kind === 'borrow') {
+        if (!state.party_id) return { field: 'party', hint: 'Выберите, от кого' };
+        if (!state.newLoan && !state.loan_id) return { field: 'loan', hint: 'Выберите заём' };
+        if (state.newLoan?.interest === 'month' && !parseRatePercent(state.typed.rate_percent)) return { field: 'rate_percent', hint: 'Введите ставку' };
+      } else {
+        if (!state.party_id) return { field: 'party', hint: kind === 'pay' ? 'Выберите, кому' : 'Выберите, от кого' };
+        if (settleInOther() && !(partMinor('settle') > 0)) return { field: 'settle', hint: 'Введите, сколько погашено в валюте долга' };
+      }
+    }
+    if (!state.wallet_id) return { field: 'wallet', hint: 'Выберите кошелёк' };
     if (needsRate() && !rateInfo().rate) return { field: 'rate', hint: 'Введите курс' };
     return null;
   }
@@ -493,25 +745,110 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // SPEC §7.2 for the draft, as ledger.js will check it: { errors, warnings }.
   function check() {
-    return checkRecord(draft(), { today, refs: refs.all, balanceAt: balanceAt(), excludeId: editId });
+    return checkRecord(draft(), {
+      today, refs: refs.all, balanceAt: balanceAt(), debtAt: debtAt(), excludeId: editId, before: editRecord,
+    });
+  }
+
+  // Stage-5 numbers from the store's records ------------------------------------------
+
+  // A value worked out from the store's records, remembered until they are read again.
+  function remember(key, compute) {
+    if (!derived.has(key)) {
+      if (derived.size > 96) derived.clear();
+      derived.set(key, compute());
+    }
+    return derived.get(key);
+  }
+
+  // The live records without the edited one: every card number of an edit leaves it out
+  // (plan §5.2), as debtAt does for the warnings.
+  function otherRecords() {
+    return remember('others', () => storeRecords.filter((row) => !row.deleted_at && row.id !== editId));
+  }
+
+  function recordById(id) {
+    return remember('byId', () => new Map(otherRecords().map((row) => [row.id, row]))).get(id) ?? null;
+  }
+
+  // ctx.debtAt of checkRecord (plan §3.1): a pair debt or a loan principal at the END of a
+  // date; null until the store has answered (no debt warnings yet, «Сохранить» never waits).
+  function debtAt() {
+    if (!storeRecords) return null;
+    return (kind, id, currency, date, { excludeId = null } = {}) => remember(`at|${kind}|${id}|${currency ?? ''}|${date}|${excludeId ?? ''}`,
+      () => (kind === 'loan' ? loanPrincipalAt(storeRecords, id, date, { excludeId }) : pairDebtAt(storeRecords, id, currency, date, { excludeId })));
+  }
+
+  // Pair debts 'party|currency' → integer at the end of a date (minus: an advance).
+  function pairsAt(date) {
+    if (!storeRecords) return null;
+    return remember(`pairs|${date}`, () => supplierDebts(otherRecords().filter((row) => row.date <= date && SUPPLIER_DEBTS.has(row.debt))));
+  }
+
+  // One pair at the end of a date: debt, open items (oldest first), advance. null until read.
+  function pairAt(partyId, currency, date) {
+    if (!storeRecords || !partyId) return null;
+    return remember(`pair|${partyId}|${currency}|${date}`, () => {
+      const list = otherRecords().filter((row) => row.date <= date && row.party_id === partyId && SUPPLIER_DEBTS.has(row.debt)
+        && pairCurrencyOf(row) === currency);
+      // Overdue on the record's date: a back-dated pay is not told about a later срок.
+      return supplierState(list, null, { today: date }).get(`${partyId}|${currency}`)
+        ?? { party_id: partyId, currency, debt: 0, open: [], advance: 0 };
+    });
+  }
+
+  // LoanState of every live loan at a date (asOf = until = the date, plan §5.2).
+  function loansAt(date) {
+    if (!storeRecords) return null;
+    return remember(`loans|${date}`, () => loanStates(otherRecords(), refs.all.loans, { asOf: date, until: date }));
+  }
+
+  function loanAt(loan, date = state.date) {
+    if (!loan || !storeRecords) return null;
+    return loansAt(date).get(loan.id) ?? remember(`loan|${loan.id}|${date}`, () => loanState(loan, otherRecords(), { asOf: date, until: date }));
+  }
+
+  function currentLoan() { return state.loan_id ? refs?.all.loanById.get(state.loan_id) ?? null : null; }
+  function debtCurrency() { return state.settle_currency ?? state.currency; }
+  // A pay or a refund in another currency than the debt: «Погашено в валюте долга».
+  function settleInOther() {
+    return (state.debtKind === 'pay' || state.debtKind === 'refund') && debtCurrency() !== state.currency;
+  }
+  function typedOf(minor) { return Number.isSafeInteger(minor) && minor > 0 ? typedAmount(minor) : ''; }
+  // «05.11» this year, «05.11.2023» before (a paper archive must not read as this year).
+  function shortDate(date) {
+    const [year, month, day] = date.split('-');
+    return year === today.slice(0, 4) ? `${day}.${month}` : `${day}.${month}.${year}`;
+  }
+  function kgsOf(minor, currency) {
+    if (currency === 'KGS') return minor;
+    const rate = rateRowOn(currency, state.date)?.rate;
+    return rate ? toKgs(minor, rate) : 0;
   }
 
   // Actions ---------------------------------------------------------------------------
 
   function press(key) {
     const target = state.target;
-    const options = target === 'qty' ? { decimals: 3 } : target === 'rate' ? { decimals: 4, maxWhole: 6 } : undefined;
+    // A draft's amounts are on the way (a borrow's amount is the user's to type).
+    if (drafting && !(draftType === 'borrow' && target === 'amount')) return;
+    const options = target === 'qty' ? { decimals: 3 }
+      : target === 'rate' ? { decimals: 4, maxWhole: 6 }
+        : target === 'rate_percent' ? { decimals: 2, maxWhole: 4 } : undefined;
     state.typed[target] = pressKey(state.typed[target], key, options);
     if (target === 'rate') state.rateTyped = true;
+    if (target === 'interest') state.interestTyped = true;
     if (state.flash === target) state.flash = null;
     renderMoney();
     if (target === 'qty') renderDetails();
+    if (state.debtKind) renderCard(); // «Весь долг» shows whether the typed amount is the whole
     renderDock();
     // The amount in words may wrap to another line while typing.
     fit();
   }
 
   function openKeypad(target) {
+    if (drafting && !(draftType === 'borrow' && target === 'amount')) return;
     state.target = target;
     state.keypadOpen = true;
     if (state.flash === target) state.flash = null;
@@ -533,7 +870,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function setKind(kind) {
     // An edit never changes the kind (delete and enter anew, plan D6).
-    if (!kind || kind === state.kind || mode === 'edit' || waiting) return;
+    if (!kind || kind === state.kind || mode === 'edit' || waiting || drafting) return;
+    clearDebt(); // another kind leaves «Оплата долга», «Возврат займа», «Заём», «Возврат аванса»
+    state.due_date = null;
     Object.assign(state, {
       kind, debt: false, category_id: null, categoryManual: false, party_id: null, object_id: kind === 'out' ? state.objectManual : null, car_id: null,
       purpose_id: null, tag_ids: [], source: null, to_wallet_id: null, to_currency: state.currency, categoryOpen: false, flash: null, walletManual: false,
@@ -546,8 +885,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
     renderAll();
   }
 
+  // The card numbers follow the date (end of that day); the typed amounts stay.
   function setDate(date) {
     state.date = date;
+    syncInterest();
+    if (state.debtKind === 'borrow' && !state.newLoan) pickLoan();
     renderAll();
   }
 
@@ -595,6 +937,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function applySource(source) {
+    clearDebt(); // «Заём» and «Возврат аванса» are left by another source
     state.source = source;
     state.party_id = null;
     state.object_id = null;
@@ -604,6 +947,288 @@ export function renderNewRecord({ view, params, isCurrent }) {
       const accounting = refs.parties.find((row) => row.code === 'accounting') ?? refs.parties.find((row) => row.norm === 'бухгалтерия');
       state.party_id = accounting?.id ?? null;
     }
+  }
+
+  // Debt modes (stage-5 plan §5.2) ---------------------------------------------------
+
+  // Another form currency: a pay / refund keeps what was typed on the side of the debt —
+  // the amount becomes «Погашено в валюте долга» when the form leaves the debt's currency,
+  // and back; a repay's parts stay in the loan currency, its big amount is typed anew; a
+  // borrow takes a loan of the new currency (or stays a new loan).
+  function debtCurrencyChanged(before) {
+    const kind = state.debtKind;
+    if (kind === 'pay' || kind === 'refund') {
+      const debtCur = debtCurrency();
+      if (before === debtCur) {
+        state.typed.settle = state.typed.amount || typedOf(owedNow());
+        state.typed.amount = '';
+      } else if (state.currency === debtCur) {
+        state.typed.amount = state.typed.settle;
+        state.typed.settle = '';
+      } else state.typed.amount = '';
+    } else if (kind === 'repay') {
+      state.typed.amount = '';
+    } else if (kind === 'borrow' && !state.newLoan) {
+      state.loan_id = null;
+      pickLoan();
+    }
+  }
+
+  // What the pair of a pay (debt) / refund (advance) holds at the end of the record date;
+  // 0 until the store has answered.
+  function owedNow() {
+    const pair = pairAt(state.party_id, debtCurrency(), state.date);
+    if (!pair) return 0;
+    return state.debtKind === 'refund' ? -pair.debt : pair.debt;
+  }
+
+  // An empty side of a pay / refund gets the whole debt (advance): the amount in the
+  // debt's currency, else «Погашено в валюте долга».
+  function fillSettle() {
+    const owed = owedNow();
+    if (!(owed > 0)) return;
+    if (settleInOther()) {
+      if (!state.typed.settle) state.typed.settle = typedOf(owed);
+    } else if (!state.typed.amount) state.typed.amount = typedOf(owed);
+  }
+
+  // «Оплатить долг ›» of «Кому», the pair picker: pay mode for that pair; the amount typed stays.
+  function enterPay(partyId, currency) {
+    Object.assign(state, {
+      debtKind: 'pay', debt: false, party_id: partyId, settle_currency: currency, loan_id: null, newLoan: null, flash: null,
+    });
+    state.typed.settle = '';
+    fillSettle();
+  }
+
+  // «Возврат аванса» of «Возврат от поставщика»: the pair of the form currency when it
+  // has an advance, else the biggest ≈ сом.
+  function enterRefund(partyId) {
+    const pick = biggestPair(partyId, (value) => -value);
+    if (!pick) return;
+    Object.assign(state, { debtKind: 'refund', settle_currency: pick.currency, flash: null });
+    state.typed.settle = '';
+    fillSettle();
+  }
+
+  // The pair of a party with the most owed (by `sign`: a debt, or −debt an advance): the
+  // form currency first, else the biggest ≈ сом on the record date. → { currency, value } | null
+  function biggestPair(partyId, sign = (value) => value) {
+    const pairs = pairsAt(state.date);
+    if (!pairs || !partyId) return null;
+    let best = null;
+    for (const [key, raw] of pairs) {
+      const [id, currency] = key.split('|');
+      const value = sign(raw);
+      if (id !== partyId || !(value > 0)) continue;
+      const rank = [currency === state.currency ? 1 : 0, kgsOf(value, currency)];
+      if (!best || rank[0] > best.rank[0] || (rank[0] === best.rank[0] && rank[1] > best.rank[1])) best = { currency, value, rank };
+    }
+    return best;
+  }
+
+  // «Вернуть заём ›», the loan picker, a draft: repay mode for a loan. Money typed before
+  // in the loan's currency is split: interest due first, the rest is principal.
+  function enterRepay(loanId) {
+    const loan = refs.all.loanById.get(loanId);
+    if (!loan) return;
+    const typed = state.debtKind === 'repay' ? 0 : parseAmount(state.typed.amount) ?? 0;
+    Object.assign(state, {
+      debtKind: 'repay', debt: false, loan_id: loan.id, party_id: loan.party_id ?? null, settle_currency: loan.currency, newLoan: null,
+      interestTyped: false, flash: null,
+    });
+    Object.assign(state.typed, { principal: '', interest: '', settle: '' });
+    keepInterest = false;
+    syncInterest();
+    if (state.currency === loan.currency) {
+      if (typed > 0) {
+        const interest = Math.min(typed, partMinor('interest'));
+        state.typed.interest = typedOf(interest);
+        state.typed.principal = typedOf(typed - interest);
+      }
+      state.typed.amount = '';
+    }
+  }
+
+  // «в т. ч. проценты» = interest due on the record date until typed (never in an edit:
+  // the stored value stays).
+  function syncInterest() {
+    if (state.debtKind !== 'repay' || state.interestTyped || mode === 'edit') return;
+    const loanNow = loanAt(currentLoan());
+    if (loanNow) state.typed.interest = typedOf(loanNow.interest_due ?? 0);
+  }
+
+  // «Обычный расход» (`debt-cancel`): out of pay / repay mode into a plain expense with
+  // the same кто, wallet, currency and amount (the way back from a hint tapped by mistake).
+  function leaveDebtMode() {
+    const amount = amountMinor();
+    clearDebt();
+    state.typed.amount = typedOf(amount);
+    if (state.party_id && !state.category_id) {
+      const keep = state.party_id;
+      applyParty(keep);
+      state.party_id = keep;
+    }
+  }
+
+  // The chip «Заём»: a borrow (кто and the loan come next).
+  function enterBorrow() {
+    clearDebt();
+    Object.assign(state, {
+      debtKind: 'borrow', source: refs.loanCategory?.id ?? null, party_id: null, object_id: null, purpose_id: null,
+    });
+  }
+
+  // Live loans of a party in a currency that are still open at the record date (a loan
+  // without records too), the newest first; an edit keeps its own loan in the list.
+  function openLoansOf(partyId, currency) {
+    if (!partyId) return [];
+    const states = loansAt(state.date);
+    return refs.all.loans
+      .filter((loan) => loan.party_id === partyId && loan.currency === currency
+        && ((mode === 'edit' && loan.id === state.loan_id) || !states || states.get(loan.id)?.open !== false))
+      .sort((a, b) => (b.start_date ?? '').localeCompare(a.start_date ?? '') || String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')));
+  }
+
+  // A borrow's loan for its кто and currency: the one chosen while it still fits, else the
+  // newest open one, else a new loan (an edit picks only existing loans).
+  function pickLoan() {
+    const loans = openLoansOf(state.party_id, state.currency);
+    if (state.loan_id && loans.some((loan) => loan.id === state.loan_id)) return;
+    if (loans.length > 0) Object.assign(state, { loan_id: loans[0].id, newLoan: null });
+    else Object.assign(state, { loan_id: null, newLoan: mode === 'edit' || !state.party_id ? null : state.newLoan ?? { ...NEW_LOAN } });
+  }
+
+  function setLender(partyId) {
+    Object.assign(state, { party_id: partyId, loan_id: null, newLoan: null });
+    pickLoan();
+  }
+
+  // «От кого» of a borrow: parties of live loans, by their last «Заём» (entry order).
+  function lenderIds() {
+    const lenders = new Set(refs.all.loans.map((loan) => loan.party_id));
+    const ids = recentKeys(refs.borrows, (row) => (lenders.has(row.party_id) && offeredParty(row.party_id) ? row.party_id : null), LENDER_CHIPS);
+    for (const loan of refs.all.loans) {
+      if (ids.length < LENDER_CHIPS && offeredParty(loan.party_id) && !ids.includes(loan.party_id)) ids.push(loan.party_id);
+    }
+    if (state.party_id && !ids.includes(state.party_id) && party(state.party_id)) ids.unshift(state.party_id);
+    return ids.slice(0, LENDER_CHIPS);
+  }
+
+  // «Ещё…» of «От кого» of a borrow: every party (archived ones under «В архиве»), a new
+  // one added at once (SPEC §6.2 «Добавить сразу»).
+  function chooseLender() {
+    const archived = (tables?.parties ?? []).filter((row) => row.archived).map((row) => ({ ...nameItem(row), group: 'В архиве' }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'ru'));
+    const items = [...refs.parties.map(nameItem).sort((a, b) => a.label.localeCompare(b.label, 'ru')), ...archived];
+    pickName({
+      title: 'От кого',
+      items,
+      normalize: normalizeParty,
+      creates: [{ label: 'Добавить', testid: 'picker-create', run: (name) => addInline('parties', { name }) }],
+      createCheck: (name) => longName(name) ?? reviveCheck(refs.all.parties, name, { party: true }),
+      similar: (name) => similarTo(refs.parties, name, { party: true }).similar.map(nameItem),
+    }).then((id) => {
+      if (!id) return;
+      setLender(id);
+      if (state.flash === 'party' || state.flash === 'loan') state.flash = null;
+      state.keypadOpen = false;
+      renderAll();
+    });
+  }
+
+  // The party of a pay card (`debt-party`): the pairs with a debt (one row per party ×
+  // currency with its amount), then every party under «Все» (a pay without a debt is an
+  // advance, warned). A refund: the pairs with an advance only.
+  function choosePair() {
+    const pay = state.debtKind === 'pay';
+    const items = [];
+    for (const [key, raw] of pairsAt(state.date) ?? []) {
+      const [partyId, currency] = key.split('|');
+      const value = pay ? raw : -raw;
+      const row = party(partyId);
+      if (!row || !(value > 0)) continue;
+      items.push({
+        id: key, label: row.name, sub: formatMoney(value, currency), group: pay ? 'Долги' : 'Авансы', aliases: row.aliases ?? [],
+      });
+    }
+    items.sort((a, b) => a.label.localeCompare(b.label, 'ru'));
+    if (pay) {
+      for (const row of [...refs.parties].sort(byName)) {
+        items.push({ id: `${row.id}|`, label: row.name, group: 'Все', aliases: row.aliases ?? [] });
+      }
+    }
+    openPicker({
+      title: pay ? 'Кому' : 'От кого', items, normalize: normalizeParty, selectedId: `${state.party_id}|${debtCurrency()}`,
+    }).then((id) => {
+      if (!id || typeof id !== 'string' || !isCurrent()) return;
+      const [partyId, currency] = id.split('|');
+      const changed = partyId !== state.party_id || (currency || state.currency) !== debtCurrency();
+      state.party_id = partyId;
+      state.settle_currency = currency || state.currency;
+      if (changed) {
+        // The whole debt of another pair is not this one's: filled anew (money typed in
+        // another currency than the debt stays).
+        state.typed.settle = '';
+        if (!settleInOther()) state.typed.amount = '';
+      }
+      fillSettle();
+      if (state.flash === 'party') state.flash = null;
+      state.keypadOpen = false;
+      renderAll();
+    });
+  }
+
+  // The party of a repay card (`loan-pick`): the open loans with their terms and principal.
+  function chooseLoan() {
+    const states = loansAt(state.date);
+    const items = refs.all.loans
+      .filter((loan) => loan.id === state.loan_id || !states || states.get(loan.id)?.open !== false)
+      .map((loan) => {
+        const now = states?.get(loan.id);
+        return {
+          id: loan.id,
+          label: party(loan.party_id)?.name ?? '—',
+          sub: [termsText(loan), now ? `основной ${formatMoney(now.principal, loan.currency)}` : null].filter(Boolean).join(' · '),
+        };
+      })
+      .sort((a, b) => a.label.localeCompare(b.label, 'ru'));
+    openPicker({ title: 'Заём', items, selectedId: state.loan_id }).then((id) => {
+      if (!id || typeof id !== 'string' || !isCurrent()) return;
+      if (id !== state.loan_id) enterRepay(id);
+      if (state.flash === 'loan') state.flash = null;
+      state.keypadOpen = false;
+      renderAll();
+    });
+  }
+
+  // «Отдать до» of a credit or a new loan (B's sheet, plan §3.8).
+  function chooseDue() {
+    const loan = state.debtKind === 'borrow';
+    openDueSheet({ value: loan ? state.newLoan?.due_date ?? null : state.due_date, from: state.date, today }).then((value) => {
+      if (value === undefined || !isCurrent()) return;
+      if (loan && state.newLoan) state.newLoan = { ...state.newLoan, due_date: value };
+      else if (!loan) state.due_date = value;
+      if (state.flash === 'due_date') state.flash = null;
+      renderAll();
+    });
+  }
+
+  // Terms of a new loan: «% в месяц» moves the keypad to «Ставка, % в месяц».
+  function setTerms(interest) {
+    state.newLoan = { ...(state.newLoan ?? NEW_LOAN), interest };
+    if (state.flash === 'loan' || state.flash === 'rate_percent') state.flash = null;
+    if (interest === 'month') {
+      state.target = 'rate_percent';
+      state.keypadOpen = true;
+    } else {
+      state.keypadOpen = false;
+      if (state.target === 'rate_percent' || state.target === 'fixed_amount') state.target = 'amount';
+    }
+    renderAll();
+    // The field the keypad now types into stays in sight (as openKeypad): the terms may have
+    // been reached by a scroll, the rate field sits near the top of the form.
+    if (interest === 'month') reveal(view.querySelector('[data-target="rate_percent"]'));
   }
 
   // F1 «Откуда» / «Куда» of the wallet chip, F2 «Ещё…» of the card's wallets (card: true),
@@ -714,10 +1339,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function setCurrency(field, code) {
+    const before = state[field];
     state[field] = code;
     if (field === 'currency') {
       state.typed.rate = '';
       state.rateTyped = false;
+      if (before !== code) debtCurrencyChanged(before);
     }
     if (field === 'to_currency' || sameCurrencyMove()) state.typed.to_amount = '';
   }
@@ -766,7 +1393,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     }).then((id) => {
       if (!id) return;
       if (state.kind === 'out') applyParty(id);
-      else state.party_id = id;
+      else setInParty(id);
       if (state.flash === 'party') state.flash = null;
       state.keypadOpen = false;
       renderAll();
@@ -1127,7 +1754,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   async function save() {
-    if (saving || !refs || waiting) return;
+    if (saving || !refs || waiting || drafting) return;
     if (inflight.size > 0) {
       // A «Добавить» or a move of an added «за что» is still writing: its row first.
       saving = true;
@@ -1147,7 +1774,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
     renderDock();
     let result;
     try {
-      result = await saveDraft(payload, { today, balanceAt: balanceAt() });
+      result = await saveDraft(payload, { today, balanceAt: balanceAt(), debtAt: debtAt() });
     } catch (error) {
       saving = false;
       // The form stays open with everything typed (SPEC §6.2); the reason in a toast.
@@ -1164,16 +1791,19 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   // The save toast. «Отменить» deletes the record only: rows added in the form stay
-  // (adding is not undone, SPEC §8.3).
-  function announce({ record, before }) {
+  // (adding is not undone, SPEC §8.3) — but a loan this borrow opened goes with it
+  // (plan §5.2: deleteRecord dropLoan).
+  function announce({ record, before, loan = null }) {
     const undo = (run) => () => run().catch((error) => toast(toLedgerError(error).message));
     if (mode === 'edit') {
       if (!before) toast('Без изменений');
       else toast(`Изменено: № ${record.number}`, { actionLabel: 'Отменить', onAction: undo(() => undoUpdate(before, { after: record })) });
       return;
     }
-    toast(toastText(record, refs.all), {
-      actionLabel: 'Отменить', onAction: undo(() => deleteRecord(record.id, { reason: 'Отменено' })),
+    const named = loan ? { ...refs.all, loanById: new Map([...refs.all.loanById, [loan.id, loan]]) } : refs.all;
+    toast(toastText(record, named), {
+      actionLabel: 'Отменить',
+      onAction: undo(() => deleteRecord(record.id, loan ? { reason: 'Отменено', dropLoan: loan.id } : { reason: 'Отменено' })),
     });
   }
 
@@ -1212,6 +1842,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function renderAll() {
     renderHead();
+    renderCard();
     renderMoney();
     renderQuick();
     renderDetails();
@@ -1228,7 +1859,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function renderHead() {
     modeBox.replaceChildren();
-    if (state.kind === 'out' && !waiting) {
+    // A pay or a repay is never «В долг»: the radio goes (plan §5.2).
+    if (state.kind === 'out' && !waiting && !state.debtKind) {
       const option = (debt, label) => el('button', {
         class: `nr-mode-option${state.debt === debt ? ' selected' : ''}`,
         type: 'button',
@@ -1267,7 +1899,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
     }));
   }
 
-  function amountBox({ target, typed, currency, label = null, sub = [], extra = null, testid, mirror = null }) {
+  // opens: the field the keypad types when the box is tapped (the big amount of a repay
+  // in the loan's currency is the sum of its parts: it opens «Основной долг»).
+  function amountBox({
+    target, typed, currency, label = null, sub = [], extra = null, testid, mirror = null, opens = target, small = false,
+  }) {
     const info = currencyInfo(currency);
     const active = state.keypadOpen && state.target === target;
     const shown = typed ? displayTyped(typed) : mirror ?? '0';
@@ -1277,13 +1913,16 @@ export function renderNewRecord({ view, params, isCurrent }) {
       el('span', { class: 'nr-digits' }, shown),
       active && el('span', { class: 'nr-caret', 'aria-hidden': 'true' }),
       !info?.symbolBefore && el('span', { class: 'nr-sym after' }, info?.symbol ?? currency));
-    const spoken = `${label ?? 'Сумма'}: ${typed ? formatMoney(parseAmount(typed) ?? 0, currency) : 'не введена'}`;
+    const said = info ? formatMoney(parseAmount(typed) ?? 0, currency) : `${displayTyped(typed)} ${currency}`;
+    const spoken = `${label ?? 'Сумма'}: ${typed ? said : 'не введена'}`;
     return el('div', {
-      class: `nr-amount-box${active ? ' active' : ''}${state.flash === target ? ' invalid' : ''}`, 'data-target': target, 'data-field': target,
+      class: `nr-amount-box${active ? ' active' : ''}${state.flash === target ? ' invalid' : ''}${small ? ' nr-part' : ''}`,
+      'data-target': target,
+      'data-field': target,
     },
     label && el('div', { class: 'nr-amount-head' }, el('span', { class: 'nr-amount-label' }, label), extra),
     el('button', {
-      class: 'nr-amount', type: 'button', 'data-testid': testid, 'aria-label': spoken, onClick: () => openKeypad(target),
+      class: 'nr-amount', type: 'button', 'data-testid': testid, 'aria-label': spoken, onClick: () => openKeypad(opens),
     }, value),
     ...sub);
   }
@@ -1361,12 +2000,23 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function renderMoney() {
     // The rate right under a foreign amount, the words (reserved line) last.
     const sub = [rateLine(), wordsLine()].filter(Boolean);
-    const nodes = [amountBox({ target: 'amount', typed: state.typed.amount, currency: state.currency, sub, testid: 'amount' })];
+    // A draft's amount stays «…» until its numbers are in (no half-filled amount flashes).
+    const repaySum = state.debtKind === 'repay' && repayInLoanCurrency(state);
+    const nodes = [amountBox({
+      target: 'amount',
+      typed: repaySum ? typedOf(amountMinor()) : state.typed.amount,
+      currency: state.currency,
+      sub,
+      testid: 'amount',
+      mirror: drafting ? '…' : null,
+      opens: repaySum ? 'principal' : 'amount',
+    })];
     const row = el('div', { class: 'nr-money-row' }, el('div', { class: 'nr-currencies' }, ...currencyChips('currency', state.wallet_id)));
     const prefix = state.kind === 'in' ? 'в' : 'из';
     if (!(state.kind === 'out' && state.debt)) row.append(walletChip('wallet_id', prefix, 'wallet'));
     else row.append(el('span', { class: 'nr-debt-note' }, 'без кошелька'));
     nodes.push(row);
+    nodes.push(...debtFields());
 
     if (isMove()) {
       const { rate: ownRate, toRate } = rates();
@@ -1398,6 +2048,165 @@ export function renderNewRecord({ view, params, isCurrent }) {
     moneyBlock.replaceChildren(...nodes);
   }
 
+  // The money fields of a debt mode under the amount (above the keypad): «Погашено в
+  // валюте долга», «Основной долг» and «в т. ч. проценты», a new loan's rate or «Сверху».
+  function debtFields() {
+    const kind = state.debtKind;
+    if (!kind || drafting) return [];
+    if ((kind === 'pay' || kind === 'refund') && settleInOther()) {
+      return [amountBox({
+        target: 'settle',
+        typed: state.typed.settle,
+        currency: debtCurrency(),
+        label: kind === 'pay' ? 'Погашено в валюте долга' : 'Погашено в валюте аванса',
+        testid: 'settle',
+      })];
+    }
+    if (kind === 'repay') {
+      const loan = currentLoan();
+      const cur = debtCurrency();
+      const showInterest = loan?.interest !== 'none' || keepInterest || migratedEdit || Boolean(state.typed.interest);
+      return [el('div', { class: `nr-parts${showInterest ? '' : ' single'}` },
+        amountBox({
+          target: 'principal', typed: state.typed.principal, currency: cur, label: 'Основной долг', testid: 'principal', small: true,
+        }),
+        showInterest && amountBox({
+          target: 'interest', typed: state.typed.interest, currency: cur, label: 'в т. ч. проценты', testid: 'interest', small: true,
+        }))];
+    }
+    if (kind === 'borrow' && state.newLoan?.interest === 'month') {
+      return [amountBox({
+        target: 'rate_percent', typed: state.typed.rate_percent, currency: '%', label: 'Ставка, % в месяц', testid: 'rate-percent', small: true,
+      })];
+    }
+    if (kind === 'borrow' && state.newLoan?.interest === 'fixed') {
+      return [amountBox({
+        target: 'fixed_amount',
+        typed: state.typed.fixed_amount,
+        currency: state.currency,
+        label: `Сверху, ${symbolOf(state.currency)}`,
+        testid: 'fixed-amount',
+        small: true,
+        sub: [el('p', { class: 'nr-received-note' }, state.typed.fixed_amount ? ' ' : 'не указано — по договорённости')],
+      })];
+    }
+    return [];
+  }
+
+  // The card of a pay, refund or repay between the header and the amount (plan §5.2).
+  function renderCard() {
+    const kind = state.debtKind;
+    if (!refs || waiting || !kind || kind === 'borrow') {
+      cardBox.replaceChildren();
+      return;
+    }
+    cardBox.replaceChildren(kind === 'repay' ? repayCard() : settleCard());
+  }
+
+  // «Оплата долга · ${party}» / «Возврат аванса · ${party}»: the debt (advance) of the
+  // pair at the end of the record date, up to 3 open items, «Весь долг».
+  function settleCard() {
+    const pay = state.debtKind === 'pay';
+    const who = party(state.party_id);
+    const cur = debtCurrency();
+    const pair = drafting ? null : pairAt(state.party_id, cur, state.date);
+    const owed = pair ? (pay ? pair.debt : -pair.debt) : null;
+    const money = (value) => formatMoney(value, cur);
+    const title = cardTitle({
+      kind: pay ? 'Оплата долга' : 'Возврат аванса',
+      name: who ? partyLabel(who.name) : pay ? 'кому?' : 'от кого?',
+      full: who?.name,
+      testid: 'debt-party',
+      field: 'party',
+      onClick: choosePair,
+    });
+    let line;
+    if (owed === null) line = state.party_id ? 'Считаю…' : ' ';
+    else if (pay) line = owed > 0 ? `Долг ${money(owed)}` : owed < 0 ? `Уже оплачено вперёд: аванс ${money(-owed)}` : 'Долга нет';
+    else line = owed > 0 ? `Аванс ${money(owed)}` : 'Аванса нет';
+    const all = owed > 0 && chip({
+      label: pay ? 'Весь долг' : 'Весь аванс',
+      selected: (settleInOther() ? partMinor('settle') : parseAmount(state.typed.amount) ?? 0) === owed,
+      testid: pay ? 'pay-all' : 'refund-all',
+      onClick: choose(() => {
+        if (settleInOther()) state.typed.settle = typedOf(owed);
+        else state.typed.amount = typedOf(owed);
+      }),
+    });
+    const items = pay && pair ? pair.open : [];
+    const shown = items.slice(0, DEBT_ITEMS).map((item) => {
+      const credit = recordById(item.debt_id);
+      const what = purpose(item.purpose_id)?.name ?? category(credit?.category_id)?.name ?? 'Долг';
+      return el('li', { class: `nr-debt-item${item.overdue ? ' overdue' : ''}`, 'data-testid': 'debt-item' },
+        `${what} от ${shortDate(item.date)} — осталось ${money(item.left)}`,
+        item.overdue && item.due_date && el('span', { class: 'nr-debt-overdue' }, ` · просрочено с ${shortDate(item.due_date)}`));
+    });
+    return el('section', { class: 'nr-debt-card', 'data-testid': 'debt-card', 'aria-label': pay ? 'Оплата долга' : 'Возврат аванса' },
+      el('div', { class: 'nr-debt-top' }, title, pay && mode !== 'edit' && cancelButton()),
+      el('div', { class: 'nr-debt-sum' }, el('p', { class: 'nr-debt-line', 'data-testid': 'debt-line' }, line), all),
+      shown.length > 0 && el('ul', { class: 'nr-debt-items' }, ...shown,
+        items.length > DEBT_ITEMS && el('li', { class: 'nr-debt-more' }, `и ещё ${items.length - DEBT_ITEMS}`)));
+  }
+
+  // «Возврат займа · ${party}»: terms, principal and interest due on the record date.
+  function repayCard() {
+    const loan = currentLoan();
+    const now = drafting ? null : loanAt(loan);
+    const who = party(loan?.party_id ?? state.party_id);
+    const title = cardTitle({
+      kind: 'Возврат займа',
+      name: who ? partyLabel(who.name) : 'выберите заём',
+      full: who?.name,
+      testid: 'loan-pick',
+      field: 'loan',
+      onClick: chooseLoan,
+    });
+    let line = loan ? 'Считаю…' : ' ';
+    if (loan && now) {
+      const money = (value) => formatMoney(value, loan.currency);
+      const parts = [termsText(loan), now.principal < 0 ? `переплата ${money(-now.principal)}` : `основной ${money(now.principal)}`];
+      if (loan.interest === 'fixed' && !Number.isSafeInteger(loan.fixed_amount)) parts.push('проценты — по договорённости');
+      else if (loan.interest !== 'none') parts.push(`проценты ≈\u00a0${money(now.interest_due ?? 0)} ${state.date === today ? 'на сегодня' : `на ${shortDate(state.date)}`}`);
+      line = parts.join(' · ');
+    }
+    const all = now && now.principal > 0 && chip({
+      label: 'Весь долг',
+      selected: partMinor('principal') === now.principal,
+      testid: 'repay-all',
+      onClick: choose(() => { state.typed.principal = typedOf(now.principal); }),
+    });
+    return el('section', { class: 'nr-debt-card', 'data-testid': 'debt-card', 'aria-label': 'Возврат займа' },
+      el('div', { class: 'nr-debt-top' }, title, mode !== 'edit' && cancelButton()),
+      el('div', { class: 'nr-debt-sum' }, el('p', { class: 'nr-debt-line', 'data-testid': 'debt-line' }, line), all));
+  }
+
+  // The card's title: the mode and who, one tap opens the picker of pairs / loans.
+  function cardTitle({ kind, name, full, testid, field, onClick }) {
+    const node = el('button', {
+      class: `nr-debt-title${state.flash === field ? ' invalid' : ''}`,
+      type: 'button',
+      'data-testid': testid,
+      'data-field': field,
+      title: full ? `${kind} · ${full}` : null,
+      'aria-label': `${kind} · ${full ?? name}. Изменить`,
+      onClick,
+    }, el('span', { class: 'nr-debt-name' }, `${kind} · ${name}`));
+    node.insertAdjacentHTML('beforeend', CHEVRON);
+    return node;
+  }
+
+  // «Обычный расход»: out of pay / repay mode (a new record only).
+  function cancelButton() {
+    return el('button', {
+      class: 'nr-debt-cancel', type: 'button', 'data-testid': 'debt-cancel',
+      onClick: () => {
+        leaveDebtMode();
+        state.flash = null;
+        renderAll();
+      },
+    }, 'Обычный расход');
+  }
+
   function renderQuick() {
     if (!refs || waiting) {
       quick.replaceChildren();
@@ -1413,6 +2222,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function quickOut() {
+    // A pay or a repay: the card above says who; «Недавние» and «Кому» are a plain expense's.
+    if (state.debtKind) return [];
     const combos = recentCombos(refs.expenses, { limit: RECENT_CHIPS, cutoff: refs.cutoff, offered: offeredCombo });
     const recent = combos.map(({ record }) => {
       const who = party(record.party_id);
@@ -1449,31 +2260,91 @@ export function renderNewRecord({ view, params, isCurrent }) {
         field: 'party',
         invalid: state.flash === 'party',
       }),
+      ...debtHints(),
     ];
+  }
+
+  // Under «Кому» (decision D3): «Долг перед …: D · Оплатить долг ›» and «Заём от …: P ·
+  // Вернуть заём ›» — one button each, after the keypad has folded (the chips over the
+  // keypad never move). Not tapped: a plain expense.
+  function debtHints() {
+    if (state.keypadOpen || state.debt || mode === 'edit' || !state.party_id || !storeRecords) return [];
+    const who = party(state.party_id);
+    if (!who) return [];
+    const name = partyLabel(who.name);
+    const hints = [];
+    const owed = biggestPair(state.party_id);
+    if (owed) {
+      hints.push(hintButton({
+        testid: 'debt-hint',
+        text: `Долг перед ${name}: ${formatMoney(owed.value, owed.currency)}`,
+        action: 'Оплатить долг',
+        onClick: () => {
+          enterPay(state.party_id, owed.currency);
+          state.keypadOpen = false;
+          renderAll();
+        },
+      }));
+    }
+    const states = loansAt(state.date);
+    let best = null;
+    for (const loan of refs.all.loans) {
+      if (loan.party_id !== state.party_id) continue;
+      const now = states.get(loan.id);
+      if (!now || !(now.principal > 0 || (now.interest_due ?? 0) > 0)) continue;
+      const rank = [loan.currency === state.currency ? 1 : 0, kgsOf(Math.max(0, now.principal), loan.currency)];
+      if (!best || rank[0] > best.rank[0] || (rank[0] === best.rank[0] && rank[1] > best.rank[1])) best = { loan, now, rank };
+    }
+    if (best) {
+      hints.push(hintButton({
+        testid: 'loan-hint',
+        text: `Заём от ${name}: ${formatMoney(Math.max(0, best.now.principal), best.loan.currency)}`,
+        action: 'Вернуть заём',
+        onClick: () => {
+          enterRepay(best.loan.id);
+          state.keypadOpen = false;
+          renderAll();
+        },
+      }));
+    }
+    return hints;
+  }
+
+  function hintButton({ testid, text, action, onClick }) {
+    return el('button', { class: 'nr-hint', type: 'button', 'data-testid': testid, onClick },
+      el('span', { class: 'nr-hint-text' }, `${text} · `),
+      el('span', { class: 'nr-hint-action' }, `${action} ›`));
   }
 
   function quickIn() {
     // An edit of an income whose category is no longer a shown source keeps it as a chip.
     const shown = [...refs.inSources];
-    const current = state.source !== BOSS_SOURCE ? category(state.source) : null;
+    const current = state.source !== BOSS_SOURCE && state.debtKind !== 'borrow' ? category(state.source) : null;
     if (current && !shown.includes(current)) shown.push(current);
     // An edit keeps its kind (SPEC §7.3): «Шеф дал» is a move, the other sources are incomes,
-    // so an edit cannot cross between them — the same lock as the kinds row (plan D6).
-    const editSide = mode === 'edit' ? (state.source === BOSS_SOURCE ? 'boss' : 'in') : null;
+    // so an edit cannot cross between them — the same lock as the kinds row (plan D6). A
+    // borrow («Заём») and a refund of an advance keep theirs too (stage 5).
+    let editSide = null;
+    if (mode === 'edit') {
+      editSide = state.debtKind === 'borrow' ? 'loan' : state.debtKind === 'refund' ? 'refund' : state.source === BOSS_SOURCE ? 'boss' : 'in';
+    }
+    const borrow = state.debtKind === 'borrow';
     const sourceChip = (side, { onClick, ...options }) => {
       const locked = editSide !== null && editSide !== side;
       const node = chip({ ...options, onClick: locked ? () => {} : onClick });
       if (locked) node.setAttribute('aria-disabled', 'true');
       return node;
     };
-    const inChip = (row) => sourceChip('in', {
-      label: row.name, selected: state.source === row.id, testid: `source-${row.code ?? row.id}`, onClick: choose(() => applySource(row.id)),
+    const inChip = (row) => sourceChip(state.debtKind === 'refund' && row === category(state.source) ? 'refund' : 'in', {
+      label: row.name, selected: !borrow && state.source === row.id, testid: `source-${row.code ?? row.id}`, onClick: choose(() => applySource(row.id)),
     });
-    // «Шеф дал» right after the app's own sources, the user's categories after it: what is
-    // there on day one never moves under the keypad, however many sources are added.
+    // «Шеф дал» right after the app's own sources, then «Заём» (stage 5), the user's
+    // categories after them: what is there on day one never moves under the keypad,
+    // however many sources are added.
     const sources = [
       ...shown.filter((row) => row.code).map(inChip),
       refs.boss && sourceChip('boss', { label: BOSS_SOURCE_LABEL, selected: state.source === BOSS_SOURCE, testid: 'source-boss', onClick: choose(() => applySource(BOSS_SOURCE)) }),
+      refs.loanCategory && sourceChip('loan', { label: 'Заём', selected: borrow, testid: 'source-loan', onClick: choose(() => { if (!borrow) enterBorrow(); }) }),
       ...shown.filter((row) => !row.code).map(inChip),
     ].filter(Boolean);
     // «+ Категория» sits in the header, so the source chips above the keypad never move
@@ -1485,7 +2356,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
       label: 'Откуда деньги', chips: sources, testid: 'sources', field: 'source', invalid: state.flash === 'source', action: addSource,
     })];
     const source = category(state.source);
-    if (state.source === BOSS_SOURCE) {
+    if (borrow) {
+      groups.push(...borrowGroups());
+    } else if (state.source === BOSS_SOURCE) {
       groups.push(el('p', { class: 'nr-line' }, `Из кошелька «${refs.boss?.name ?? 'Шеф'}» в «${wallet(state.wallet_id)?.name ?? '…'}», запишется в «Должны шефу».`));
     } else if (source && source.code !== 'accounting') {
       const offered = (id) => (offeredParty(id) ? id : null);
@@ -1495,7 +2368,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       if (state.party_id && !ids.includes(state.party_id)) ids.unshift(state.party_id);
       const who = ids.slice(0, WHO_CHIPS).map((id) => chip({
         label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
-        onClick: choose(() => { state.party_id = id; }),
+        onClick: choose(() => setInParty(id)),
       }));
       groups.push(chipGroup({
         label: 'От кого',
@@ -1506,18 +2379,163 @@ export function renderNewRecord({ view, params, isCurrent }) {
         field: 'party',
         invalid: state.flash === 'party',
       }));
+      if (source.code === 'supplier_refund') groups.push(refundToggle());
+    }
+    return groups.filter(Boolean);
+  }
+
+  // «От кого» of an income. Another кто leaves «Возврат аванса» (its toggle shows again
+  // when that кто has an advance); an edit keeps the refund.
+  function setInParty(id) {
+    if (state.debtKind === 'refund' && mode !== 'edit' && id !== state.party_id) clearDebt();
+    state.party_id = id;
+  }
+
+  // «Возврат аванса» (`refund-toggle`): with a кто that has an advance in any currency the
+  // income becomes a refund of it (in·refund), prefilled with the advance (plan §5.2).
+  function refundToggle() {
+    if (mode === 'edit' || !state.party_id) return null;
+    const refund = state.debtKind === 'refund';
+    const advance = refund ? { currency: debtCurrency(), value: owedNow() } : biggestPair(state.party_id, (value) => -value);
+    if (!advance || (!refund && !(advance.value > 0))) return null;
+    return chipGroup({
+      label: 'Аванс',
+      testid: 'refund',
+      chips: [chip({
+        label: 'Возврат аванса',
+        sub: advance.value > 0 ? formatMoney(advance.value, advance.currency) : null,
+        selected: refund,
+        testid: 'refund-toggle',
+        onClick: choose(() => {
+          if (refund) clearDebt();
+          else enterRefund(state.party_id);
+        }),
+      })],
+    });
+  }
+
+  // «Заём»: «От кого» (parties of live loans), then the loan the money adds to, or a new
+  // loan with its terms (plan §5.2).
+  function borrowGroups() {
+    const lenders = lenderIds().map((id) => chip({
+      label: partyLabel(party(id)?.name ?? ''),
+      title: party(id)?.name,
+      selected: state.party_id === id,
+      testid: 'lender',
+      onClick: choose(() => {
+        if (id !== state.party_id) setLender(id);
+      }),
+    }));
+    const groups = [chipGroup({
+      label: 'От кого',
+      chips: lenders,
+      action: groupAction('Ещё…', () => chooseLender(), { testid: 'lender-more', ariaLabel: 'Ещё: поиск и новый' }),
+      rows: 2,
+      testid: 'lenders',
+      field: 'party',
+      invalid: state.flash === 'party',
+    })];
+    if (!state.party_id) return groups;
+    const who = partyLabel(party(state.party_id)?.name ?? '');
+    const loans = openLoansOf(state.party_id, state.currency);
+    const states = loansAt(state.date);
+    const chips = [];
+    if (loans.length > 1) {
+      for (const loan of loans) {
+        chips.push(chip({
+          label: `от ${shortDate(loan.start_date ?? state.date)} · ${termsText(loan)}`,
+          selected: !state.newLoan && state.loan_id === loan.id,
+          testid: 'loan-choice',
+          onClick: choose(() => Object.assign(state, { loan_id: loan.id, newLoan: null })),
+        }));
+      }
+    }
+    if (mode !== 'edit' && loans.length > 0) {
+      chips.push(chip({
+        label: 'Новый заём', selected: Boolean(state.newLoan), testid: 'loan-new', onClick: choose(() => Object.assign(state, { loan_id: null, newLoan: { ...NEW_LOAN } })),
+      }));
+    }
+    const loan = !state.newLoan ? currentLoan() : null;
+    let line = null;
+    if (loan) {
+      const now = states?.get(loan.id);
+      const debt = now ? formatMoney(Math.max(0, now.principal), loan.currency) : null;
+      // An edit of a record already in this loan adds nothing: the principal shown is the one
+      // without this record (the states leave it out), and the words say so.
+      const text = mode === 'edit' && loan.id === editLoanId
+        ? `Заём: ${who}, ${termsText(loan)}${debt ? ` · без этой записи долг ${debt}` : ''}`
+        : `Добавится к займу: ${who}, ${termsText(loan)}${debt ? `, долг ${debt}` : ''}`;
+      line = el('p', { class: 'nr-line nr-loan-line', 'data-testid': 'loan-line' }, text);
+    } else if (!state.newLoan && mode === 'edit') {
+      line = el('p', { class: 'nr-line nr-loan-line', 'data-testid': 'loan-line' }, `Займа ${who} в ${symbolOf(state.currency)} нет`);
+    }
+    if (line || chips.length > 0) {
+      groups.push(el('section', {
+        class: `nr-loan${state.flash === 'loan' ? ' invalid' : ''}`, 'data-field': 'loan', 'data-testid': 'loan', 'aria-label': 'Заём',
+      }, line, chips.length > 0 && el('div', { class: 'chip-wrap' }, ...chips)));
+    }
+    if (state.newLoan) groups.push(...termsGroups());
+    return groups;
+  }
+
+  // Terms of a new loan: «Без процентов | % в месяц | Сумма сверху», «по дням | по месяцам».
+  function termsGroups() {
+    const terms = state.newLoan;
+    const term = (interest, label) => chip({
+      label, selected: terms.interest === interest, testid: `terms-${interest}`, onClick: () => setTerms(interest),
+    });
+    const groups = [chipGroup({
+      label: 'Новый заём', testid: 'terms', chips: [term('none', 'Без процентов'), term('month', '% в месяц'), term('fixed', 'Сумма сверху')],
+    })];
+    if (terms.interest === 'month') {
+      const accrual = (key, label) => chip({
+        label,
+        selected: (terms.accrual ?? 'days') === key,
+        testid: `accrual-${key}`,
+        onClick: choose(() => { state.newLoan = { ...state.newLoan, accrual: key }; }),
+      });
+      groups.push(el('div', { class: 'nr-accrual' },
+        el('div', { class: 'chip-wrap' }, accrual('days', 'по дням'), accrual('months', 'по месяцам')),
+        el('p', { class: 'nr-line nr-quiet', 'data-testid': 'accrual-hint' }, ACCRUAL_HINT[terms.accrual ?? 'days'])));
     }
     return groups;
+  }
+
+  // «Вернули шефу» (`form-boss-return`): «Куда» = «Шеф» in the form currency, «Откуда» =
+  // the wallet of the last return to it (else the default). Only when «Шеф» exists. The
+  // first chip of the «Недавние» grid, not a group of its own: a row more would push the
+  // recent pairs under the keypad at 360×740 (SPEC §6.2; the grid keeps its 2 rows).
+  // pairSelected: a recent pair already shows this choice (one lit chip per choice).
+  function bossReturnChip(pairSelected = false) {
+    const { boss } = refs;
+    if (!boss) return null;
+    const last = refs.live.find((row) => row.kind === 'move' && row.to_wallet_id === boss.id && usable(row.wallet_id));
+    return chip({
+      label: 'Вернули шефу',
+      sub: `→ ${boss.name} · ${symbolOf(state.currency)}`,
+      selected: state.to_wallet_id === boss.id && !pairSelected,
+      testid: 'form-boss-return',
+      onClick: choose(() => {
+        state.to_wallet_id = boss.id;
+        state.to_currency = state.currency;
+        state.typed.to_amount = '';
+        if (last) state.wallet_id = last.wallet_id;
+        else if (!usable(state.wallet_id)) state.wallet_id = defaultWallet(refs.moves, usable) ?? refs.wallets.find((row) => row.kind === 'money')?.id ?? null;
+        state.walletManual = true;
+      }),
+    });
   }
 
   function quickMove() {
     const keys = recentKeys(refs.moves.filter((row) => usable(row.wallet_id) && usable(row.to_wallet_id)),
       (row) => `${row.wallet_id}|${row.currency}|${row.to_wallet_id}|${row.to_currency}`, PAIR_CHIPS);
+    let pairSelected = false;
     const pairs = keys.map((key) => {
       const [from, currency, to, toCurrency] = key.split('|');
       const fromName = wallet(from)?.name ?? '?';
       const toName = wallet(to)?.name ?? '?';
       const selected = state.wallet_id === from && state.to_wallet_id === to && state.currency === currency && state.to_currency === toCurrency;
+      if (selected) pairSelected = true;
       // «Наличные» / «→ Оптима · $», an exchange in one wallet: «Наличные» / «$ → сом».
       const money = currency === toCurrency ? symbolOf(currency) : `${symbolOf(currency)} → ${symbolOf(toCurrency)}`;
       return chip({
@@ -1533,7 +2551,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
         }),
       });
     });
-    return [pairs.length > 0 && chipGroup({ label: 'Недавние', chips: pairs, grid: true, testid: 'pairs' })];
+    const chips = [bossReturnChip(pairSelected), ...pairs].filter(Boolean);
+    return [chips.length > 0 && chipGroup({
+      label: pairs.length > 0 ? 'Недавние' : 'Шеф', chips, grid: true, testid: 'pairs',
+    })];
   }
 
   function quickGive() {
@@ -1726,12 +2747,18 @@ export function renderNewRecord({ view, params, isCurrent }) {
       return;
     }
     const card = el('div', { class: 'form-rows nr-card' });
-    if (state.kind === 'out') {
+    if (state.debtKind) {
+      // A pay, repay, refund or borrow has no category, object or «за что» (ledger.js
+      // stores them null): only «Отдать до» of a new loan, the tags and the note.
+      if (state.debtKind === 'borrow' && state.newLoan) card.append(dueRow(state.newLoan.due_date));
+      card.append(tagGroup());
+    } else if (state.kind === 'out') {
       const cat = category();
       if (!cat || state.categoryOpen) {
         card.append(categoryGroup());
         if (cat) card.append(walletGroup());
       } else card.append(summaryRow());
+      if (state.debt) card.append(dueRow(state.due_date));
       if (cat?.car_field) card.append(carGroup());
       else if (!cat || cat.object_rule !== 'hidden') card.append(objectGroup());
       card.append(purposeGroup(), tagGroup(), qtyRow());
@@ -1747,6 +2774,17 @@ export function renderNewRecord({ view, params, isCurrent }) {
       card.append(tagGroup());
     }
     details.replaceChildren(card, noteInput);
+  }
+
+  // «Отдать до · без срока ▾» (`due-date`) of a credit and of a new loan (plan §5.2).
+  function dueRow(value) {
+    const node = el('button', {
+      class: `form-row nr-due${state.flash === 'due_date' ? ' invalid' : ''}`, type: 'button', 'data-testid': 'due-date', 'data-field': 'due_date', onClick: chooseDue,
+    },
+    el('span', { class: 'row-label' }, 'Отдать до'),
+    el('span', { class: `row-value${value ? '' : ' empty'}` }, value ? formatDate(value) : 'без срока'));
+    node.insertAdjacentHTML('beforeend', CHEVRON);
+    return node;
   }
 
   // Warnings of SPEC §7.2 (plan 2.3): lines above «Сохранить» that never block it — two
@@ -1771,10 +2809,13 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function renderDock() {
     keypad.hidden = !state.keypadOpen;
     dock.classList.toggle('open', state.keypadOpen);
-    const ready = Boolean(refs) && !waiting;
+    const ready = Boolean(refs) && !waiting && !drafting;
     const result = ready && amountMinor() > 0 ? check() : null;
     const [error] = result?.errors ?? [];
-    const gap = !ready ? { hint: 'Загрузка…' } : missing() ?? (error ? { hint: error.message } : null);
+    let gap;
+    if (!refs || waiting) gap = { hint: 'Загрузка…' };
+    else if (drafting) gap = { hint: 'Считаю…' };
+    else gap = missing() ?? (error ? { hint: error.message } : null);
     renderWarnings(result?.warnings ?? []);
     saveButton.setAttribute('aria-disabled', String(Boolean(gap) || saving));
     saveButton.textContent = gap ? gap.hint : 'Сохранить';
