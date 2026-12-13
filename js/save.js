@@ -31,8 +31,12 @@ const named = (entry) => Boolean(cleanName(entry?.name));
 // borrow that opens a loan, new_loan (ledger.js saveRecord). Pending names first, their
 // ids go into the draft, then saveRecord (new) or updateRecord (draft.id). opts.balanceAt
 // and opts.debtAt feed the minus / advance / overpay warnings (ledger.js checkRecord).
-// After the commit: recordsChanged([record.id]) — record ids only, never a loan id.
-// → { record, before /* edit only */, created: { party, purpose, tags, person }, loan /* new loan or null */, warnings }
+// After the commit: recordsChanged([record.id, ...ids of the records a car's receipt
+// re-priced]) — record ids only, never a loan id. repriced / cars (stage 6): what the
+// write did to the other records and the card of a car (ledger.js syncCar); the form's
+// «Отменить» passes them back as `revert` (deleteRecord / undoUpdate).
+// → { record, before /* edit only */, created: { party, purpose, tags, person }, loan /* new loan or null */, warnings,
+//     repriced: [{ before, after }], cars: [{ before, after }] }
 export async function saveDraft(draft, { today = todayIso(), balanceAt = null, debtAt = null } = {}) {
   let result;
   try {
@@ -61,12 +65,20 @@ export async function saveDraft(draft, { today = todayIso(), balanceAt = null, d
       const options = { today, balanceAt, debtAt };
       const saved = next.id ? await updateRecord(next.id, next, options) : await saveRecord(next, options);
       return {
-        record: saved.record, before: saved.before ?? null, created, loan: saved.loan ?? null, warnings: saved.warnings ?? [],
+        record: saved.record,
+        before: saved.before ?? null,
+        created,
+        loan: saved.loan ?? null,
+        warnings: saved.warnings ?? [],
+        repriced: saved.repriced ?? [],
+        cars: saved.cars ?? [],
       };
     });
   } catch (error) {
     throw toLedgerError(error);
   }
-  if (!Dexie.currentTransaction && (result.before || !draft?.id)) recordsChanged([result.record.id]);
+  if (!Dexie.currentTransaction && (result.before || !draft?.id)) {
+    recordsChanged([result.record.id, ...result.repriced.map(({ after }) => after.id)]);
+  }
   return result;
 }

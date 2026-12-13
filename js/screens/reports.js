@@ -9,6 +9,12 @@
 // the «Приход» / «Расход» subtotals of the lines it shows. Every number opens what it is
 // made of: a line its records (/records?line=…), «На начало» / «На конец» / «в т. ч.
 // потрачено своих» / «Деньги компании» the sheet «Из чего сложилось», a «Долги» row its card.
+// Stage 6 (plan §5.7, SPEC §6.5 «Этап 6»): a third view «Машины» (?view=cars) — the registry of
+// js/screens/cars.js on today, without the period arrows (the period stays in the address for
+// the other views and «Excel»); its segment only while some car is listed (the switcher then
+// has three columns in the same width, one row at 360 px); «+» there — «Получили машину».
+// «Долги» → «Нам должны» lists the contractors who owe for a car («за «Пример-Седан» с 15.12»).
+import { carHref } from '../card-links.js';
 import { onRecordsChanged } from '../changes.js';
 import { companyMoney } from '../debts.js';
 import { moneyLineLabel, partyLabel, termsText } from '../describe.js';
@@ -19,13 +25,15 @@ import {
 import { replaceParams } from '../nav.js';
 import { breakdownText, moneyTotalText } from '../objects-model.js';
 import { addMonths, isPeriod, periodLabel, periodRange } from '../pivot.js';
-import { debtsView, moneyView } from '../report-views.js';
-import { getView } from '../store.js';
+import { carsView, debtsView, moneyView } from '../report-views.js';
+import { carsStamp, getView, templatesStamp } from '../store.js';
 import { el } from '../ui/dom.js';
 import { openExcelSheet } from '../ui/excel-sheet.js';
 import { icon } from '../ui/icons.js';
 import { openPeriodSheet } from '../ui/period-sheet.js';
+import { resetPlusAction } from '../ui/plus.js';
 import { openSheet } from '../ui/sheet.js';
+import { hasRegistryCars, renderCarsRegistry, setCarInPlus } from './cars.js';
 import { showError } from './dir-list.js';
 
 const TAB = 'reports';
@@ -37,6 +45,11 @@ const SOM = `${NBSP}сом`;
 const LABEL_MIN = 92;
 // An amount longer than this many characters gets a smaller font (playbook ux: never cut).
 const LONG_AMOUNT = 13;
+
+const VIEWS = new Set(['money', 'debts', 'cars']);
+// Whether the last load found a listed car: a second visit draws the three-segment switcher
+// at once instead of growing it after the load.
+let knownCars = null;
 
 const symbolOf = (code) => currencyInfo(code)?.symbol ?? code;
 // «−150 000» / «+300 000» without the currency (a column says it).
@@ -147,12 +160,14 @@ function walletHref(refs, walletId) {
 
 export function renderReports({ view, params, isCurrent }) {
   const today = todayIso();
-  let mode = params.get('view') === 'debts' ? 'debts' : 'money';
+  let mode = VIEWS.has(params.get('view')) ? params.get('view') : 'money';
   let period = reportsPeriod(params.get('period'), today);
   let data = null;
   let loads = 0;
   let laidWidth = 0;
-  const cache = new Map(); // `${generation}|${mode}|${period}` → view model
+  // `${generation}|${mode}|${period}|${cars stamp}|${templates stamp}` → view model: «Где стоит» and a
+  // receipt-card change write no record (the generation stays), the stamps follow them.
+  const cache = new Map();
 
   // Head, period, body, switcher -------------------------------------------------------------
 
@@ -178,11 +193,23 @@ export function renderReports({ view, params, isCurrent }) {
   const segment = (value, text, testid) => el('button', {
     class: 'segment', type: 'button', role: 'radio', 'data-testid': testid, 'data-view': value, onClick: () => setMode(value),
   }, text);
+  const carsSegment = segment('cars', 'Машины', 'reports-cars');
   const switcher = el('div', {
     class: 'segments rp-switch', role: 'radiogroup', 'aria-label': 'Отчёт', 'data-testid': 'reports-switch',
-  }, segment('money', 'Деньги', 'reports-money'), segment('debts', 'Долги', 'reports-debts'));
+  }, segment('money', 'Деньги', 'reports-money'), segment('debts', 'Долги', 'reports-debts'), carsSegment);
+
+  // The «Машины» segment only while a car is listed (empty is not shown); the address asking
+  // for it keeps it until the load says.
+  function showCarsSegment(on) {
+    carsSegment.hidden = !on;
+    switcher.classList.toggle('segments-3', on);
+  }
+  showCarsSegment(knownCars === true || mode === 'cars');
 
   function showState() {
+    periodRow.hidden = mode === 'cars';
+    if (mode === 'cars') setCarInPlus();
+    else resetPlusAction();
     label.textContent = periodLabel(period, today);
     const stepping = stepPeriod(period, -1, today) !== null;
     prev.classList.toggle('rp-hidden', !stepping);
@@ -197,7 +224,7 @@ export function renderReports({ view, params, isCurrent }) {
   }
 
   function writeAddress() {
-    if (mode === 'debts') params.set('view', 'debts');
+    if (mode !== 'money') params.set('view', mode);
     else params.delete('view');
     if (period === monthOf(today)) params.delete('period');
     else params.set('period', period);
@@ -245,12 +272,14 @@ export function renderReports({ view, params, isCurrent }) {
 
   function model() {
     const range = periodRange(period, today);
-    const key = `${data.generation}|${mode}|${period}`;
+    const key = `${data.generation}|${mode}|${mode === 'cars' ? '' : period}|${carsStamp(data.refs)}|${templatesStamp(data.refs)}`;
     if (!cache.has(key)) {
       if (cache.size > 8) cache.clear();
-      cache.set(key, mode === 'money'
-        ? moneyView(data, { from: range.from, to: range.to, today })
-        : debtsView(data, { from: range.from, to: range.to, today }));
+      let result;
+      if (mode === 'money') result = moneyView(data, { from: range.from, to: range.to, today });
+      else if (mode === 'debts') result = debtsView(data, { from: range.from, to: range.to, today });
+      else result = carsView(data, { today });
+      cache.set(key, result);
     }
     return { range, result: cache.get(key) };
   }
@@ -260,8 +289,18 @@ export function renderReports({ view, params, isCurrent }) {
     const top = view.scrollTop;
     const { range, result } = model();
     if (mode === 'money') drawMoney(result, range);
-    else drawDebts(result);
+    else if (mode === 'debts') drawDebts(result);
+    else drawCars(result);
     view.scrollTop = top;
+  }
+
+  // «Машины» ------------------------------------------------------------------------------------
+
+  function drawCars(cv) {
+    moneyState = null;
+    const slot = el('div', { class: 'rp-cars', 'data-testid': 'reports-cars-view' });
+    body.replaceChildren(el('p', { class: 'rp-asof', 'data-testid': 'reports-cars-asof' }, 'На сегодня'), slot);
+    renderCarsRegistry(slot, data, { tab: TAB, today, model: cv });
   }
 
   // «Деньги» ------------------------------------------------------------------------------------
@@ -487,7 +526,9 @@ export function renderReports({ view, params, isCurrent }) {
   // kgs: ≈ сом of the row's amount (report-views), shown under it for another currency, so
   // the «≈» totals above can be followed row by row (SPEC §6.1).
   // kgsNote: « с процентами» when the ≈ holds the interest due of a loan.
-  function debtRow({ testid, href, id, currency, title, terms = null, lines = [], amount, amountClass = '', items = [], kgs = null, kgsNote = '' }) {
+  function debtRow({
+    testid, href, id, currency, title, terms = null, lines = [], amount, amountClass = '', items = [], kgs = null, kgsNote = '', kind = null,
+  }) {
     const approx = currency !== 'KGS' && Number.isSafeInteger(kgs) && kgs !== 0
       ? el('span', { class: 'row-sub rp-debt-kgs', 'data-testid': 'debts-kgs' }, `≈\u00a0${formatMoney(Math.abs(kgs), 'KGS')}${kgsNote}`)
       : null;
@@ -499,6 +540,7 @@ export function renderReports({ view, params, isCurrent }) {
       ...items);
     const props = {
       class: `row rp-debt${href ? ' row-button chevron' : ''}`, 'data-testid': testid, 'data-id': id ?? '', 'data-currency': currency,
+      'data-kind': kind ?? undefined,
     };
     return el('li', {}, href ? el('a', { ...props, href }, main) : el('div', props, main));
   }
@@ -606,6 +648,15 @@ export function renderReports({ view, params, isCurrent }) {
     })));
 
     section('owed', 'Нам должны', dv.owedToUs.map((row) => {
+      // A contractor who owes for a car (stage 6): the car card is what the debt is made of.
+      if (row.type === 'car') {
+        const car = refs.walletById.get(row.car_id)?.name ?? '—';
+        return debtRow({
+          testid: 'debts-owed', kind: 'car', href: carHref(row.car_id, TAB), id: row.car_id, currency: row.currency, title: partyName(row.party_id),
+          amount: fmt(row.amount, row.currency), amountClass: ' rp-owed', kgs: row.kgs,
+          lines: [`за «${car}»${row.since ? ` с ${shortDate(row.since, today)}` : ''}`],
+        });
+      }
       if (row.type === 'advance') {
         return debtRow({
           testid: 'debts-owed', href: cardHref('/party', row.party_id), id: row.party_id, currency: row.currency, title: partyName(row.party_id),
@@ -655,9 +706,17 @@ export function renderReports({ view, params, isCurrent }) {
 
   async function load() {
     const thisLoad = ++loads;
-    const fresh = await getView({ rows: true, today });
+    const fresh = await getView({ rows: true, cars: true, today });
     if (!isCurrent() || thisLoad !== loads) return data;
     data = fresh;
+    knownCars = hasRegistryCars(data.cars);
+    showCarsSegment(knownCars);
+    // `view=cars` without a listed car falls back to «Деньги» (plan §5.7).
+    if (mode === 'cars' && !knownCars) {
+      mode = 'money';
+      writeAddress();
+      showState();
+    }
     draw();
     return data;
   }

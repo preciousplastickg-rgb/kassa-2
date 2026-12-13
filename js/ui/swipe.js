@@ -21,6 +21,15 @@ function blockedBy(target, root) {
   return false;
 }
 
+// Whether a closed swipe row (its data-swipe-row value, null: none under the finger) takes
+// a horizontal move of dx: only the way it has an action.
+function rowTakes(row, dx) {
+  if (!row || row === 'none') return false;
+  if (row === 'left') return dx < 0;
+  if (row === 'right') return dx > 0;
+  return true;
+}
+
 // options.allowed() → { back, prev, next } for the current screen;
 // options.commit(kind, offset) with kind 'back' | 'prev' | 'next'; false keeps the screen.
 // options.track(offset, allowed) follows the finger; options.cancel() when it lets go short.
@@ -50,8 +59,16 @@ export function attachSwipes(view, {
     if (browserEdgeSwipe && (touch.clientX < EDGE_PX || touch.clientX > innerWidth - EDGE_PX)) return;
     if (blockedBy(event.target, view)) return;
     // A record row has its own swipes (js/ui/swipe-row.js); the left 24 px stay the screen's.
-    if (touch.clientX > EDGE_PX && event.target.closest?.('[data-swipe-row]')) return;
-    gesture = { x: touch.clientX, y: touch.clientY, state: 'pending', allowed: allowed(), samples: [] };
+    // An open row keeps every gesture; a closed one only the way it has an action
+    // (data-swipe-row 'left' | 'right' | 'both' | 'none'; empty = both) — the other way is
+    // the screen's, decided below once the move is horizontal (stage-6 plan §5.3).
+    let row = null;
+    if (touch.clientX > EDGE_PX) {
+      const node = event.target.closest?.('[data-swipe-row]');
+      if (node?.classList.contains('open')) return;
+      if (node) row = node.getAttribute('data-swipe-row') || 'both';
+    }
+    gesture = { x: touch.clientX, y: touch.clientY, state: 'pending', allowed: allowed(), samples: [], row };
   }, { passive: true });
 
   view.addEventListener('touchmove', (event) => {
@@ -67,7 +84,7 @@ export function attachSwipes(view, {
     if (gesture.state === 'pending') {
       if (Math.abs(dx) < DECIDE_PX && Math.abs(dy) < DECIDE_PX) return;
       const { back, prev, next } = gesture.allowed;
-      if (Math.abs(dx) < Math.abs(dy) * 1.2 || !(back || prev || next)) {
+      if (Math.abs(dx) < Math.abs(dy) * 1.2 || !(back || prev || next) || rowTakes(gesture.row, dx)) {
         gesture.state = 'scroll';
         return;
       }

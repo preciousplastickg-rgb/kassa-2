@@ -1,8 +1,9 @@
 // Главная (SPEC §6.1, stage-3 plan 2.7): the company under the title, then independent
 // blocks in the order of settings.home_blocks. Stage 3 renders the backup banner (the
 // stage-2 code, unchanged), «Деньги» and «Последние записи»; stage 5 «Мы должны» and «Нам
-// должны» (plan §5.3); keys of later stages render nothing yet, `visible: false` hides a
-// block, an empty block is not shown. A block folds by its header; the state is saved in
+// должны» (plan §5.3); stage 6 «К оплате», «Объекты · декабрь», «Машины у компании» and the
+// contractor rows of «Нам должны» (stage-6 plan §5.3). `visible: false` hides a block
+// (set in «Ещё → Настройки → Главная», which fires 'kassa2:home-blocks'), an empty block is not shown. A block folds by its header; the state is saved in
 // settings.home_blocks (`collapsed`). Each block draws into its own slot, so a block that
 // waits for the store appears in its place without moving the others. Balances, debts and
 // company money come from debts.js / overview.js through the store (invariants 3, 9);
@@ -11,26 +12,33 @@ import {
   BACKUP_SAVED, backupReminder, prepareBackupFile, quickBackup, readSnooze,
 } from '../backup.js';
 import {
-  loanHref, newHref, openItemTitle, partyHref, recordsHref, shortDate, walletHref,
+  carHref, loanHref, newHref, openItemTitle, partyHref, recordsHref, shortDate, walletHref,
 } from '../card-links.js';
+import { heldTotal } from '../cars.js';
 import { onRecordsChanged } from '../changes.js';
 import { HOME_BLOCKS, db, getSettings, nowIso } from '../db.js';
 import { partyLabel } from '../describe.js';
-import { updateSettings } from '../ledger.js';
-import { formatMoney, pluralRu, todayIso } from '../money.js';
+import { skipPeriod, unskipPeriod, updateSettings } from '../ledger.js';
+import {
+  formatMoney, monthName, monthOf, pluralRu, todayIso,
+} from '../money.js';
 import { navigate } from '../nav.js';
 import {
-  breakdownText, moneyBlock, moneyTotalText, personParts, walletAmountsText,
+  breakdownText, homeObjects, moneyBlock, moneyTotalText, objectName, personParts, walletAmountsText,
 } from '../objects-model.js';
+import { dueTotal } from '../recurring.js';
 import { getRefs, getView } from '../store.js';
 import { el } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { recordRow } from '../ui/record-row.js';
 import { openSheet } from '../ui/sheet.js';
+import { attachSwipeRow } from '../ui/swipe-row.js';
 import { toast } from '../ui/toast.js';
 import { PREPARING, failed } from './backup.js';
 
 const LATEST = 5;
+// Dispatched on window by «Ещё → Настройки → Главная» after each write (stage-6 plan §5.3).
+const HOME_BLOCKS_CHANGED = 'kassa2:home-blocks';
 const DEBT_ROWS = 7; // rows of «Мы должны» / «Нам должны»; more → «Все — N ›» (plan §5.3)
 const LONG_AMOUNT = 14; // a longer amount gets a smaller font, never a cut (playbook ux)
 
@@ -80,9 +88,16 @@ export function renderHome({ view, isCurrent }) {
 
   // Collapse ----------------------------------------------------------------------------
 
-  function saveBlocks() {
-    const snapshot = blocks.map((block) => ({ ...block }));
-    saving = saving.then(() => updateSettings({ home_blocks: snapshot })).catch(failed);
+  // A fold changes only `collapsed` of its own block in the settings row read afresh: the
+  // order and «Показывать» may have changed meanwhile in «Ещё → Настройки → Главная»
+  // (stage-6 plan §5.3), and this screen's snapshot must not write them back.
+  function saveBlocks(block) {
+    const { key } = block;
+    const collapsed = Boolean(block.collapsed);
+    saving = saving.then(async () => {
+      const list = blockList(await getSettings()).map((item) => (item.key === key ? { ...item, collapsed } : item));
+      await updateSettings({ home_blocks: list });
+    }).catch(failed);
   }
 
   // The block's head: the fold toggle (title and chevron) and, beside it, the block's
@@ -102,7 +117,7 @@ export function renderHome({ view, isCurrent }) {
         toggle.setAttribute('aria-expanded', String(!block.collapsed));
         body.hidden = Boolean(block.collapsed);
         if (folded) folded.hidden = !block.collapsed;
-        saveBlocks();
+        saveBlocks(block);
       },
     }, folded ? el('span', { class: 'home-block-titles' }, titleNode, folded) : titleNode, icon('chevron', 'home-block-chevron'));
     if (folded) folded.hidden = !block.collapsed;
@@ -256,6 +271,17 @@ export function renderHome({ view, isCurrent }) {
 
   function owedRow(row, view, today) {
     const { refs } = view;
+    // A contractor who still owes for a car (stage 6): the row opens the car card, the
+    // button records works against it (SPEC §6.1 «Блоки этапа 6», Q3).
+    if (row.type === 'car') {
+      const car = refs.walletById.get(row.car_id);
+      const since = row.since ? ` с ${shortDate(row.since, today)}` : '';
+      return debtRow({
+        testid: 'owed-car', id: row.car_id, currency: row.currency, href: carHref(row.car_id, 'home'),
+        title: partyTitle(refs, row.party_id), sub: `за «${car?.name ?? '—'}»${since}`, amount: money(row.amount, row.currency),
+        button: { testid: 'owed-car-work', label: 'Зачесть работы', href: newHref([['draft', 'car_work'], ['car', row.car_id]]) },
+      });
+    }
     if (row.type === 'advance') {
       return debtRow({
         testid: 'owed-advance', id: row.party_id ?? 'none', currency: row.currency, href: row.party_id ? partyHref(row.party_id, 'home') : recordsHref({ party: 'none', currency: row.currency }, 'home'),
@@ -344,6 +370,181 @@ export function renderHome({ view, isCurrent }) {
     }));
   }
 
+  // «К оплате» (SPEC §6.1 «Блоки этапа 6», plan §5.3) ----------------------------------------
+
+  // «за декабрь», «за ноябрь 2025» (an earlier year: the paper archive must not read as this
+  // year), «Январь пропущен» (capital) — the month of a period next to today.
+  function monthWords(period, today, { capital = false } = {}) {
+    const name = monthName(period);
+    const word = capital ? name.charAt(0).toUpperCase() + name.slice(1) : name;
+    return period.slice(0, 4) !== today.slice(0, 4) && period < monthOf(today) ? `${word} ${period.slice(0, 4)}` : word;
+  }
+
+  // «≈ 2 500 сом» of an approximate one, nothing for an imported one without a sum.
+  function dueAmountText(item) {
+    if (item.amount === null || item.amount === undefined) return '';
+    const text = formatMoney(item.amount, item.currency);
+    return item.amount_fixed ? text : `≈\u00a0${text}`;
+  }
+
+  async function skipDue(item, today) {
+    let result;
+    try {
+      result = await skipPeriod(item.template_id, item.period);
+    } catch (error) {
+      failed(error);
+      return false;
+    }
+    if (!result.before) return true;
+    toast(`${monthWords(item.period, today, { capital: true })} пропущен`, {
+      actionLabel: 'Отменить',
+      onAction: () => unskipPeriod(item.template_id, item.period).catch(failed),
+    });
+    return true;
+  }
+
+  // A row: the title (up to two lines), under it «до 05.01» / «сегодня» / red «просрочено с
+  // 06.12» (+ « · за ноябрь» when the month is not this one) and the amount; a tap opens the
+  // form «Оплатить», a left swipe opens «Пропустить», which skips on its tap (lead Q14).
+  function dueRow(item, today) {
+    const when = item.status === 'overdue'
+      ? el('span', { class: 'owe-overdue' }, `просрочено с ${shortDate(item.due_date, today)}`)
+      : item.status === 'today' ? 'сегодня' : `до ${shortDate(item.due_date, today)}`;
+    const month = item.period !== monthOf(today) ? ` · за ${monthWords(item.period, today)}` : '';
+    const amount = dueAmountText(item);
+    const row = el('div', { class: 'swipe-row' },
+      el('a', {
+        class: 'due-row',
+        href: newHref([['draft', 'template'], ['template', item.template_id], ['period', item.period]]),
+        'data-testid': 'due-row',
+        'data-id': item.template_id,
+        'data-period': item.period,
+        'data-status': item.status,
+      },
+      el('span', { class: 'due-title' }, item.title || 'Регулярный'),
+      el('span', { class: 'owe-line' },
+        el('span', { class: 'owe-sub' }, when, month),
+        amount && el('span', { class: `owe-amount${amount.length > LONG_AMOUNT ? ' owe-long' : ''}`, 'data-testid': 'owe-amount' }, amount))));
+    attachSwipeRow(row, {
+      left: {
+        label: 'Пропустить', action: 'due-skip', tone: 'warn', run: () => skipDue(item, today),
+      },
+      full: false,
+    });
+    return row;
+  }
+
+  async function drawDue(block) {
+    const fresh = nextDraw(block.key);
+    const today = todayIso();
+    const view = await getView({ due: true, today });
+    if (!fresh()) return;
+    const items = view.due ?? [];
+    if (items.length === 0) {
+      fill(block.key, null);
+      return;
+    }
+    const total = dueTotal(items, { rates: view.refs.rates, today, templates: view.refs.templates, walletById: view.refs.walletById });
+    const all = '#/templates?tab=home';
+    // Every number opens what it is made of: the head total and «Все — N ›» lead to «Регулярные».
+    const hasSum = items.some((item) => item.amount !== null && item.amount !== undefined);
+    const text = hasSum ? moneyTotalText({ total_kgs: total.kgs, missing: total.missing, approx: true }).replace('≈ ', '≈\u00a0') : null;
+    const right = text
+      ? el('a', {
+        class: `home-block-total${text.length > LONG_AMOUNT ? ' home-total-long' : ''}`, href: all, 'data-testid': 'due-total', 'aria-label': `К оплате: ${text}`,
+      }, text)
+      : el('a', { class: 'home-block-link', href: all, 'data-testid': 'due-total' }, 'Все ›');
+    const urgent = total.overdue > 0 ? `просрочено: ${total.overdue}` : total.today > 0 ? `сегодня: ${total.today}` : null;
+    const folded = urgent ? el('span', { class: 'home-block-urgent', 'data-testid': 'due-overdue' }, urgent) : null;
+    const shown = items.slice(0, DEBT_ROWS);
+    const list = el('div', { class: 'due-list' }, shown.map((item) => dueRow(item, today)));
+    if (items.length > shown.length) {
+      list.append(el('div', { class: 'due-all' }, el('a', { class: 'home-owe-all', href: all, 'data-testid': 'due-all' }, `Все — ${items.length} ›`)));
+    }
+    const body = el('div', { class: 'home-block-body' }, el('section', { class: 'card owe-card due-card' }, list));
+    fill(block.key, blockShell(block, {
+      testid: 'block-due', title: 'К оплате', right, body, folded,
+    }));
+  }
+
+  // «Объекты · декабрь»: the 3 objects with the largest costs of this month (homeObjects, pivot).
+  async function drawObjects(block) {
+    const fresh = nextDraw(block.key);
+    const today = todayIso();
+    const view = await getView({ rows: true, today });
+    if (!fresh()) return;
+    const result = homeObjects(view, monthOf(today), today);
+    if (result.rows.length === 0) {
+      fill(block.key, null);
+      return;
+    }
+    const all = el('a', {
+      class: 'home-block-link', href: '#/objects', 'data-nav': 'objects', 'data-testid': 'objects-all',
+    }, 'Все ›');
+    // One line a row, as the wallets of «Деньги»: the name and the costs of the month.
+    const list = el('ul', { class: 'rows' }, result.rows.map((row) => el('li', {}, el('a', {
+      class: 'row row-button chevron home-money-row', href: `#/object?id=${encodeURIComponent(row.id)}&tab=home`, 'data-testid': 'objects-row', 'data-id': row.id,
+    },
+    el('span', { class: 'row-main' }, el('span', { class: 'row-title' }, row.name)),
+    el('span', { class: 'home-money-amount' }, formatMoney(row.month_kgs, 'KGS'))))));
+    const body = el('div', { class: 'home-block-body' }, el('section', { class: 'card' }, list));
+    fill(block.key, blockShell(block, {
+      testid: 'block-objects', title: `Объекты · ${monthName(result.month)}`, right: all, body,
+    }));
+  }
+
+  // «Машины у компании»: held cars, the longest held first; > 60 days in red (SPEC §6.1).
+  function carRow(state, refs, today) {
+    const object = state.object_id ? refs.objectById.get(state.object_id) : null;
+    const parts = [];
+    if (object) parts.push(objectName(object));
+    if (state.apartment) parts.push(`кв. ${state.apartment}`);
+    if (state.days_held !== null && state.days_held !== undefined) {
+      const days = state.days_held === 0 ? 'сегодня' : `${state.days_held} ${pluralRu(state.days_held, ['день', 'дня', 'дней'])}`;
+      parts.push(state.long ? el('span', { class: 'home-days-long', 'data-testid': 'car-days-long' }, days) : days);
+    }
+    const sub = parts.length ? el('span', {}, ...parts.flatMap((part, index) => (index ? [' · ', part] : [part]))) : null;
+    return debtRow({
+      testid: 'cars-row', id: state.car_id, currency: state.currency, href: carHref(state.car_id, 'home'),
+      title: state.name, sub, amount: formatMoney(state.balance, state.currency),
+    });
+  }
+
+  async function drawCars(block) {
+    const fresh = nextDraw(block.key);
+    const today = todayIso();
+    const view = await getView({ cars: true, today });
+    if (!fresh()) return;
+    const held = [...(view.cars?.values() ?? [])].filter((state) => state.status === 'held')
+      .sort((a, b) => (b.days_held ?? -1) - (a.days_held ?? -1) || String(a.name).localeCompare(String(b.name), 'ru'));
+    if (held.length === 0) {
+      fill(block.key, null);
+      return;
+    }
+    const total = heldTotal(held, view.refs, today);
+    const text = moneyTotalText({ total_kgs: total.kgs, missing: total.missing, approx: true }).replace('≈ ', '≈\u00a0');
+    const right = el('a', {
+      class: `home-block-total${text.length > LONG_AMOUNT ? ' home-total-long' : ''}`,
+      href: '#/reports?view=cars',
+      'data-nav': 'reports',
+      'data-testid': 'cars-total',
+      'aria-label': `Машины у компании: ${text}`,
+    }, text);
+    const long = held.filter((state) => state.long).length;
+    const folded = long > 0 ? el('span', { class: 'home-block-urgent', 'data-testid': 'cars-long' }, `дольше 60 дней: ${long}`) : null;
+    const shown = held.slice(0, DEBT_ROWS);
+    const list = el('ul', { class: 'rows owe-list' }, shown.map((state) => carRow(state, view.refs, today)));
+    if (held.length > shown.length) {
+      list.append(el('li', { class: 'owe-item' }, el('a', {
+        class: 'home-owe-all', href: '#/reports?view=cars', 'data-nav': 'reports', 'data-testid': 'cars-all',
+      }, `Все — ${held.length} ›`)));
+    }
+    const body = el('div', { class: 'home-block-body' }, el('section', { class: 'card owe-card' }, list));
+    fill(block.key, blockShell(block, {
+      testid: 'block-cars', title: 'Машины у компании', right, body, folded,
+    }));
+  }
+
   // «Последние записи» ---------------------------------------------------------------------
 
   async function drawLatest(block) {
@@ -402,14 +603,25 @@ export function renderHome({ view, isCurrent }) {
   // Loading ------------------------------------------------------------------------------------
 
   const RECORD_BLOCKS = {
-    money: drawMoney, we_owe: drawWeOwe, owed_to_us: drawOwedToUs, latest: drawLatest,
+    money: drawMoney, we_owe: drawWeOwe, owed_to_us: drawOwedToUs, due: drawDue, objects: drawObjects, cars: drawCars, latest: drawLatest,
   };
+  // Blocks that need the flatten rows start after the others have drawn (plan §6): the
+  // rows are the slowest part of a cold start and the other blocks must not wait for them.
+  const LATE_BLOCKS = new Set(['objects']);
 
   function drawRecordBlocks() {
+    const early = [];
+    const late = [];
     for (const block of blocks) {
       if (block.visible === false || !RECORD_BLOCKS[block.key]) continue;
-      RECORD_BLOCKS[block.key](block).catch(failed);
+      if (LATE_BLOCKS.has(block.key)) late.push(block);
+      else early.push(RECORD_BLOCKS[block.key](block).catch(failed));
     }
+    if (late.length === 0) return;
+    Promise.allSettled(early).then(() => setTimeout(() => {
+      if (!isCurrent()) return;
+      for (const block of late) RECORD_BLOCKS[block.key](block).catch(failed);
+    }, 0));
   }
 
   async function load() {
@@ -446,11 +658,17 @@ export function renderHome({ view, isCurrent }) {
   const off = onRecordsChanged(() => queueMicrotask(() => {
     if (isCurrent() && blocks.length > 0) drawRecordBlocks();
   }));
+  // «Ещё → Настройки → Главная» (E2) changed the order or «Показывать»: build the blocks again.
+  const onBlocks = () => {
+    if (isCurrent()) load().catch(failed);
+  };
   window.addEventListener(BACKUP_SAVED, onSaved);
+  window.addEventListener(HOME_BLOCKS_CHANGED, onBlocks);
   view.replaceChildren(head, container);
   load().catch(failed);
   return () => {
     window.removeEventListener(BACKUP_SAVED, onSaved);
+    window.removeEventListener(HOME_BLOCKS_CHANGED, onBlocks);
     off();
   };
 }

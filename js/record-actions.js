@@ -19,9 +19,9 @@ function partyName(refs, id) {
   return party ? partyLabel(party.name) : NO_PARTY;
 }
 
-// One MinusChange of debts.minusAfterChange in words (plan §3.4): a wallet and a person
-// with the lowest value; a supplier and a loan with what stays owed to us after all
-// records (the lowest only when a later debt ate it all).
+// One MinusChange of debts.minusAfterChange in words (plan §3.4): a wallet, a person and a
+// car (stage 6) with the lowest value; a supplier and a loan with what stays owed to us after
+// all records (the lowest only when a later debt ate it all).
 export function minusText(change, refs) {
   const money = (value) => formatMoney(value, change.currency);
   const from = formatDate(change.from);
@@ -33,6 +33,11 @@ export function minusText(change, refs) {
   if (change.kind === 'person') {
     const name = refs?.walletById?.get(change.wallet_id)?.name ?? 'Человек';
     return `${name} потратит свои с ${from}: ${money(-change.min)}`;
+  }
+  if (change.kind === 'car') {
+    // Stage 6 (plan §4.5): «Остаток «Пример-Седан» уйдёт в минус с 15.12.2026: −$10 000».
+    const name = refs?.walletById?.get(change.wallet_id)?.name ?? 'Машина';
+    return `Остаток «${name}» уйдёт в минус с ${from}: ${money(change.min)}`;
   }
   if (change.kind === 'supplier') return `${partyName(refs, change.party_id)}: аванс ${money(left)} с ${from}`;
   if (change.kind === 'loan') {

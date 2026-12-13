@@ -1,4 +1,5 @@
-// «Excel для бухгалтера» (SPEC §9.2, stage 3; stage 5 adds «Кому и от кого» and «Долги»):
+// «Excel для бухгалтера» (SPEC §9.2, stage 3; stage 5 adds «Кому и от кого» and «Долги»; stage 6
+// adds the contractors who owe for a car to «Долги» → «Нам должны», no sheet «Машины»):
 // sheets «Записи», «Объекты», «Кому и от кого», «Долги», «Остатки», «Как раньше». Sums of
 // records come from pivot over flatten (invariant 9), balances and debts from debts.js and
 // report-views.js (invariant 3). buildWorkbook and workbookBytes are pure given the SheetJS
@@ -396,7 +397,9 @@ function debtsSheet(XLSX, ctx) {
 
   const owed = [];
   for (const row of debts.owedToUs) {
-    if (row.type === 'advance') owed.push([textCell(party(row.party_id)), 'аванс', row.currency, money(row.amount)]);
+    // Stage 6 (SPEC §9.2 «Листы этапа 6»): a contractor who owes for a car, in the car's currency.
+    if (row.type === 'car') owed.push([textCell(party(row.party_id)), textCell(`за машину «${wallet(row.car_id)}»`), row.currency, money(row.amount)]);
+    else if (row.type === 'advance') owed.push([textCell(party(row.party_id)), 'аванс', row.currency, money(row.amount)]);
     else if (row.type === 'loan-over') {
       if (row.amount > 0) owed.push([textCell(party(row.party_id)), 'переплата займа', row.currency, money(row.amount)]);
       if (row.interest_over > 0) owed.push([textCell(party(row.party_id)), 'переплата процентов', row.currency, money(row.interest_over)]);

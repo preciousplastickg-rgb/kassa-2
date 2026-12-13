@@ -18,30 +18,45 @@
 // END of the record's date, without the edited record (the same numbers as the ledger's
 // advance / overpay warnings, which get debtAt from the store's records).
 //
+// Stage 6 (SPEC §6.2 «Этап 6», §7.7, §7.8; stage-6 plan §5.2): the car modes — an out or a
+// move from a car wallet («Передать», «Зачесть работы», «Вернули деньгами», «Продано» and
+// their edits): the fixed line «Из машины «…» · остаток …» instead of the wallet and the
+// currency, the receipt's rate, the live «Разница по бартеру» of a move, no «Недавние», a
+// «Кому» that sets only the кто, the kinds locked — and «Получили машину», the source
+// «Машина» of «Приход» (the car to choose, «От кого» the buyer, the amount «Оценка»). The
+// presets `/new?draft=template&template=&period=` (a month of a regular payment: the line
+// «Аренда офиса · за январь 2027», a fixed sum filled, an approximate one with «Обычно ≈»)
+// and `/new?draft=car_in|car_give|car_work|car_back|car_sell|car_cost[&car=]`; the template
+// mode `/new?mode=template[&template=]` (the four kinds without debts, loans and cars, no
+// date; «Сохранить» writes the template, not a record).
+//
 // Layout: header (✕ · «Оплачено | В долг» · date, then the four kinds), the amount
 // with currency chips and the wallet chip, the chips of the kind (Недавние and Кто
 // for an expense), then the details card; at the bottom a dock with the own keypad
 // (open on entry), the warnings and «Сохранить», always visible. A chip tap folds the
 // keypad, a tap on an amount opens it for that amount.
+import { carMoveKgs, isCarReceipt } from '../car-math.js';
+import { carStates } from '../cars.js';
 import { PURPOSE_CODES, SERVICE_CATEGORY_CODES, db } from '../db.js';
 import {
   balanceAt as balanceOf, loanPrincipalAt, pairDebtAt, supplierDebts, supplierState,
 } from '../debts.js';
 import {
-  canEditInForm, parseRatePercent, partyLabel, termsText, toastText,
+  canEditInForm, monthLabel, parseRatePercent, partyLabel, templateTitle, termsText, toastText,
 } from '../describe.js';
 import {
   BOSS_SOURCE_LABEL, addCar, addFromForm, archivedElsewhereText, bossSourceTaken, carMovedText, chipTakenText, chipTwin, movePurpose,
 } from '../dict.js';
 import {
-  DRAFT_EMPTY, DRAFT_KINDS, DRAFT_TYPES, draftPreset,
+  DRAFT_KINDS, DRAFT_TYPES, TEMPLATE_GONE, draftEmptyText, draftPreset,
 } from '../drafts.js';
 import {
-  BOSS_SOURCE, WINDOW_MS, buildDraft, currencyCodes, defaultSource, defaultWallet, formFromRecord, frequentKeys, recentCombos,
-  recentKeys, repayInLoanCurrency, sourceCategories, tagIds, typedAmount, typedValues, whoIds,
+  BOSS_SOURCE, WINDOW_MS, buildDraft, currencyCodes, defaultSource, defaultWallet, formFromRecord, formKindOf, frequentKeys, recentCombos,
+  noteHints, recentKeys, repayInLoanCurrency, sourceCategories, tagIds, typedAmount, typedValues, whoIds,
 } from '../form-chips.js';
 import {
-  LedgerError, checkRecord, deleteRecord, isIsoDate, toLedgerError, undoUpdate,
+  LedgerError, addTemplate, checkRecord, checkTemplate, deleteRecord, isIsoDate, templateDraftOf, toLedgerError, undoAddTemplate, undoTemplate,
+  undoUpdate, updateTemplate,
 } from '../ledger.js';
 import { loanState, loanStates } from '../loans.js';
 import {
@@ -62,6 +77,7 @@ import { el } from '../ui/dom.js';
 import { backButton } from '../ui/form.js';
 import { createKeypad, displayTyped, pressKey } from '../ui/keypad.js';
 import { openPicker } from '../ui/picker.js';
+import { openTemplateSheet } from '../ui/template-sheet.js';
 import { dismissToast, toast } from '../ui/toast.js';
 
 const KINDS = [
@@ -122,6 +138,14 @@ const ACCRUAL_HINT = {
 };
 const SUPPLIER_DEBTS = new Set(['credit', 'pay', 'refund']);
 const pairCurrencyOf = (record) => (record.debt === 'credit' ? record.currency : record.settle_currency ?? record.currency);
+// Stage 6: the presets that open a car mode (their kinds stay; «Расход на машину» is a plain
+// expense with the car).
+const CAR_DRAFTS = new Set(['car_in', 'car_give', 'car_work', 'car_back', 'car_sell']);
+// The head of a car mode says which button of the car card opened it (review ux-5).
+const CAR_TITLES = {
+  car_in: 'Получили машину', car_give: 'Передать', car_work: 'Зачесть работы', car_back: 'Вернули деньгами', car_sell: 'Продано',
+};
+const KIND_WORDS = { out: 'Расход', in: 'Приход', move: 'Перевод', give: 'Выдать' };
 
 export function renderNewRecord({ view, params, isCurrent }) {
   // The toast of the screen below (the last save's «№ 512 · … · Отменить») would lie over
@@ -137,7 +161,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // person), an expense from a wallet or to a party, a give to a person, a move from a
   // wallet, any of them on a past date.
   const asked = (key) => (mode === 'new' ? params?.get(key) || null : null);
-  const draftType = DRAFT_TYPES.includes(asked('draft')) && !presetObject && !presetCategory ? asked('draft') : null;
+  // Stage 6: the template mode (`/new?mode=template[&template=]`) — a new regular payment or
+  // «Изменить запись» of one; «Сохранить» writes the template, never a record.
+  const templateMode = mode === 'new' && asked('mode') === 'template';
+  const draftType = DRAFT_TYPES.includes(asked('draft')) && !presetObject && !presetCategory && !templateMode ? asked('draft') : null;
   const paramParty = asked('party');
   const paramCurrency = CURRENCIES.some((row) => row.code === asked('currency')) ? asked('currency') : null;
   const paramLoan = asked('loan');
@@ -146,10 +173,15 @@ export function renderNewRecord({ view, params, isCurrent }) {
   const paramTo = asked('to');
   const paramFrom = asked('from');
   const paramDate = isIsoDate(asked('date')) && asked('date') <= today ? asked('date') : null;
+  // Stage 6 presets: the car of `draft=car_*`, the template and month of `draft=template`.
+  const paramCar = asked('car');
+  const paramTemplate = asked('template');
+  const paramPeriod = asked('period');
   const askedKind = params?.get('kind');
   const state = {
+    // A template's kind comes with the template (null until the directories are read).
     kind: draftType ? DRAFT_KINDS[draftType]
-      : KINDS.some((kind) => kind.key === askedKind) && !presetObject && !presetCategory ? askedKind : 'out',
+      : KINDS.some((kind) => kind.key === askedKind) && !presetObject && !presetCategory && !templateMode ? askedKind : templateMode ? null : 'out',
     debt: false,
     // Stage 5: 'pay' | 'refund' | 'borrow' | 'repay' | null (a credit stays `debt`).
     debtKind: ['pay', 'refund', 'borrow', 'repay'].includes(draftType) ? draftType : null,
@@ -181,6 +213,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
     // category, a preset, the record of an edit or «Повторить»), not filled by «Недавние»
     // or a «Кто»: a «Кто» with no expenses keeps it (SPEC §6.2, by the user's request).
     categoryManual: false,
+    // The car of «Расход на машину» (the car card's «+»): «Недавние» and «Кто» of a car
+    // category keep it, as objectManual keeps the object card's object (stage 6).
+    carManual: null,
     party_id: null,
     object_id: null,
     // The object of `/new?object=` (the object card's «+»): «Недавние» and «Кто» keep it
@@ -193,6 +228,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
     note: '',
     categoryOpen: false,
     flash: null,
+    // Stage 6: the template month this record pays («Оплатить», an edit of a payment).
+    template_id: null,
+    period: null,
+    // An approximate template's usual sum: «Обычно ≈ …» while the amount is empty.
+    usualAmount: null,
   };
   // The directories as read (and as rows added here return them): refs are derived from
   // them, so a row added in «Ещё…» is in every list at once (plan 2.5).
@@ -226,6 +266,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   let migratedEdit = false;
   let editRecord = null; // the stored record of «Изменить» (checkRecord: only new interest warns)
   let editLoanId = null; // the loan of the record being edited (its loan-line says so)
+  let templateRow = null; // the template of `/new?mode=template&template=` (its draft is edited)
 
   // Skeleton first: the window shows at once, the chips fill in when the data is read.
   const modeBox = el('div', { class: 'nr-mode-slot' });
@@ -251,9 +292,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
     'data-field': 'note',
     onInput: () => {
       state.note = noteInput.value;
+      renderNoteHints();
       renderDock();
     },
     onFocus: () => {
+      renderNoteHints();
       // The system keyboard takes over: the own pad folds.
       if (!state.keypadOpen) return;
       state.keypadOpen = false;
@@ -264,6 +307,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
       if (event.key === 'Enter') noteInput.blur();
     },
   });
+  // Past notes of the «Кому» / «От кого» under the note (SPEC §8.2): below the keypad, so the
+  // chips above it never move.
+  const noteHintsBox = el('div', { class: 'nr-note-hints', 'data-testid': 'note-hints', hidden: true });
   const keypad = createKeypad({ onKey: press });
   const warningsBox = el('div', { class: 'nr-warnings', 'aria-live': 'polite', hidden: true });
   const saveButton = el('button', { class: 'button button-primary button-save nr-save', type: 'button', 'data-testid': 'save', onClick: save });
@@ -273,14 +319,19 @@ export function renderNewRecord({ view, params, isCurrent }) {
   attachKindSwipe();
   renderAll();
 
-  // A draft reads the store view with the debts (its numbers, < 1 s, plan §6).
-  const viewJob = draftType ? getView({ debts: true, today }) : null;
+  // A draft reads the store view with the debts (its numbers, < 1 s, plan §6); stage 6 adds
+  // the cars (debts bring them) and, for a template, the paid months.
+  const viewJob = draftType ? getView({ debts: true, cars: true, due: draftType === 'template', today }) : null;
+  // The order of the «Машина» chips, per refs (carChipRows).
+  const carOrders = new WeakMap();
 
   const refsJob = loadRefs().then((loaded) => {
     if (!isCurrent()) return false;
     refs = loaded;
     if (mode !== 'new' && !applyRecord(loaded.record)) return false;
+    if (templateMode && !startTemplate()) return false;
     waiting = false;
+    if (!state.kind) state.kind = templateKind();
     // Defaults first: a preset's wallet or party (with its last expense's wallet) wins.
     applyKindDefaults();
     applyPresets();
@@ -345,7 +396,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   async function loadRefs() {
     const recordId = editId ?? repeatId;
-    const [records, wallets, categories, parties, objects, purposes, tags, rates, loans, record] = await Promise.all([
+    const [records, wallets, categories, parties, objects, purposes, tags, rates, loans, templates, record] = await Promise.all([
       db.records.orderBy('number').reverse().limit(RECORDS_READ).toArray(),
       db.wallets.toArray(),
       db.categories.toArray(),
@@ -355,10 +406,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
       db.tags.toArray(),
       db.rates.toArray(),
       db.loans.toArray(),
+      db.templates.toArray(),
       recordId ? db.records.get(recordId) : null,
     ]);
     tables = {
-      wallets, categories, parties, objects, purposes, tags, rates, loans,
+      wallets, categories, parties, objects, purposes, tags, rates, loans, templates,
     };
     readRecords = records;
     return deriveRefs(tables, records, record ?? null);
@@ -380,11 +432,13 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // Everything the form uses, from the raw tables and the newest records. Pure.
   function deriveRefs(raw, records, record) {
     const {
-      wallets, categories, parties, objects, purposes, tags, rates, loans,
+      wallets, categories, parties, objects, purposes, tags, rates, loans, templates,
     } = raw;
     const live = records.filter((row) => !row.deleted_at);
     // Refs of ledger.js (archived rows included) for checkRecord, describe.js and the toast.
-    const all = makeRefs({ wallets, categories, purposes, parties, objects, tags, loans, rates });
+    const all = makeRefs({
+      wallets, categories, purposes, parties, objects, tags, loans, rates, templates,
+    });
     const { walletById, categoryById } = all;
     const isCar = (id) => walletById.get(id)?.kind === 'car';
     const isService = (id) => SERVICE_CATEGORY_CODES.includes(categoryById.get(id)?.code);
@@ -435,6 +489,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
       gives: live.filter((row) => row.kind === 'move' && isPerson(row.to_wallet_id) && !isCar(row.wallet_id)),
       moves: live.filter((row) => row.kind === 'move' && !isCar(row.wallet_id) && !isCar(row.to_wallet_id)
         && !(boss && row.wallet_id === boss.id) && !isPerson(row.to_wallet_id)),
+      // Stage 6: «Машина по бартеру» (set by «Получили машину» only), the receipts (their
+      // buyers come first in «От кого») and the transfers from cars (their contractors come
+      // first in «Кому» of «Передать»).
+      carCategory: categories.find((row) => row.kind === 'in' && row.code === 'car_income') ?? null,
+      receipts: live.filter((row) => isCarReceipt(row, all)),
+      transfers: live.filter((row) => row.kind === 'out' && !row.debt && isCar(row.wallet_id) && row.party_id),
     };
   }
 
@@ -464,7 +524,41 @@ export function renderNewRecord({ view, params, isCurrent }) {
     noteInput.value = state.note;
     // A debt has no wallet: «Оплачено» then starts from the last one used.
     if (!state.wallet_id) state.wallet_id = defaultWallet(refs.expenses, usable) ?? refs.wallets.find((row) => row.kind === 'money')?.id ?? null;
+    // «Повторить» of «Получили машину»: a car has one receipt, the car is chosen anew.
+    if (mode === 'repeat' && isCarReceipt(record, refs.all)) Object.assign(state, { wallet_id: null, car_id: null });
     return true;
+  }
+
+  // `/new?mode=template&template=`: the template's draft into the form (its wallet when it is
+  // still offered, else the kind's default). A deleted or unknown template goes back with
+  // the reason. → whether the form goes on
+  function startTemplate() {
+    if (!paramTemplate) return true;
+    const row = refs.all.templateById.get(paramTemplate) ?? null;
+    if (!row || row.deleted_at) {
+      toast(TEMPLATE_GONE);
+      goBack('/templates');
+      return false;
+    }
+    templateRow = row;
+    const fields = formFromRecord({ ...templateDraftOf(row.draft), date: today, debt: null }, refs.all, { mode: 'new', today, rateOnDate: rateRowOn });
+    Object.assign(state, fields, {
+      typed: { ...EMPTY_TYPED, ...fields.typed },
+      walletManual: usable(fields.wallet_id),
+      categoryManual: Boolean(fields.category_id),
+      keypadOpen: !fields.typed.amount,
+      target: 'amount',
+    });
+    noteInput.value = state.note;
+    return true;
+  }
+
+  // The kind of `draft=template` (its DRAFT_KINDS is null) from the template's draft; a new
+  // template (template mode) starts as «Расход».
+  function templateKind() {
+    const own = paramTemplate ? refs.all.templateById.get(paramTemplate)?.draft ?? null : null;
+    if (!own || !['out', 'in', 'move'].includes(own.kind)) return 'out';
+    return formKindOf({ ...own, debt: null }, refs.all).kind;
   }
 
   // `/new?object=` and `/new?category=`: an expense with that object or category.
@@ -505,6 +599,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // `/new?draft=`, before the store has answered: the kind, the mode and who (party,
   // loan, person, «Шеф») from the directories, so the window shows what it is at once.
   function startDraft() {
+    if (draftType === 'template') return; // its kind is in already; the rest comes with the view
+    if (CAR_DRAFTS.has(draftType) || draftType === 'car_cost') {
+      startCarDraft();
+      return;
+    }
     const who = paramParty && party(paramParty) ? paramParty : null;
     const currency = paramCurrency ?? 'KGS';
     if (draftType === 'pay' || draftType === 'refund') {
@@ -532,27 +631,59 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (draftType === 'boss' && refs.boss) state.to_wallet_id = refs.boss.id;
   }
 
+  // `draft=car_*` before the store has answered: the car and its currency at once (the
+  // numbers come with the view); «Получили машину» shows the source «Машина».
+  function startCarDraft() {
+    const car = wallet(paramCar)?.kind === 'car' ? wallet(paramCar) : null;
+    if (draftType === 'car_in') {
+      Object.assign(state, {
+        source: refs.carCategory?.id ?? null, party_id: null, object_id: null, purpose_id: null, wallet_id: car?.id ?? null, car_id: car?.id ?? null, walletManual: true,
+      });
+      if (car?.currency) state.currency = car.currency;
+      return;
+    }
+    if (!car) return;
+    if (draftType === 'car_cost') {
+      Object.assign(state, { car_id: car.id, carManual: car.id });
+      return;
+    }
+    Object.assign(state, {
+      wallet_id: car.id, walletManual: true, currency: car.currency ?? 'KGS', to_currency: car.currency ?? 'KGS',
+    });
+  }
+
   // The store view is in: the preset of js/drafts.js fills the form (plan §3.7). A filled
   // amount starts with the keypad folded (the mode card, «Весь долг» and «Сохранить» in
   // view); else it opens on the first empty money field.
   function applyDraft(store) {
     drafting = false;
     const preset = draftPreset(store, draftType, {
-      partyId: paramParty, currency: paramCurrency, loanId: paramLoan, personId: paramPerson, today, date: state.date,
+      partyId: paramParty, currency: paramCurrency, loanId: paramLoan, personId: paramPerson, carId: paramCar, templateId: paramTemplate, period: paramPeriod, today, date: state.date,
     });
     if (!preset) {
       leaveDraft();
       renderAll();
-      toast(DRAFT_EMPTY[draftType]);
+      toast(draftEmptyText(store, draftType, { templateId: paramTemplate }));
       return;
     }
     const typedBefore = state.typed.amount;
     const fields = formFromRecord(preset, refs.all, { mode: 'new', today, rateOnDate: rateRowOn });
+    // A template's category and the car category of «Расход на машину» count as chosen: a
+    // «Кто» with no expenses keeps them (SPEC §6.2).
+    const ownCategory = Boolean(fields.category_id) && (draftType === 'template' || draftType === 'car_cost');
     Object.assign(state, fields, {
-      typed: { ...EMPTY_TYPED, ...fields.typed }, walletManual: true, categoryManual: false, target: 'amount', flash: null,
+      typed: { ...EMPTY_TYPED, ...fields.typed },
+      walletManual: true,
+      categoryManual: ownCategory,
+      target: 'amount',
+      flash: null,
+      usualAmount: preset.usual_amount ?? null,
+      carManual: draftType === 'car_cost' ? preset.car_id ?? null : null,
     });
     if (!state.typed.amount && typedBefore && preset.amount === null) state.typed.amount = typedBefore;
-    if (!usable(state.wallet_id) && !wallet(state.wallet_id)?.boss) {
+    noteInput.value = state.note; // a template's note
+    // A car mode keeps the car wallet (and «Получили машину» an empty one until a car is chosen).
+    if (!usable(state.wallet_id) && !wallet(state.wallet_id)?.boss && !CAR_DRAFTS.has(draftType)) {
       state.walletManual = false;
       applyKindDefaults();
     }
@@ -560,6 +691,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
     // A borrow's amount typed while the view was read: the keypad stays under the finger.
     state.keypadOpen = !filled || (preset.amount === null && Boolean(typedBefore));
     if (!filled) state.target = state.debtKind === 'repay' && repayInLoanCurrency(state) ? 'principal' : 'amount';
+    // «Продано»: the car's balance goes, what came for it is typed (plan §5.2).
+    if (draftType === 'car_sell' && filled) {
+      state.keypadOpen = true;
+      state.target = 'to_amount';
+    }
   }
 
   // Nothing to pay or return (or the view could not be read): a plain new record of that
@@ -568,6 +704,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
     clearDebt();
     state.keypadOpen = true;
     state.target = 'amount';
+    // An unknown car (stage 6): a plain record of the kind, from a money wallet.
+    if (wallet(state.wallet_id)?.kind === 'car' || isCarIncome()) {
+      Object.assign(state, { wallet_id: null, car_id: null, walletManual: false, source: state.kind === 'in' ? null : state.source });
+      if (state.kind !== 'in') applyKindDefaults();
+    }
     if (state.kind === 'in') {
       state.source = null;
       applyKindDefaults();
@@ -645,11 +786,18 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   // Whether the record needs a rate of its own currency (an exchange with som gets it
-  // from the two amounts).
-  function needsRate() { return state.currency !== 'KGS' && !(isExchange() && state.to_currency === 'KGS'); }
+  // from the two amounts). Out of a car it always does: «Продано» for сом is priced at the
+  // car's receipt rate, not at the two amounts (stage-6 plan §3.1).
+  function needsRate() {
+    if (sourceCar()) return state.currency !== 'KGS';
+    return state.currency !== 'KGS' && !(isExchange() && state.to_currency === 'KGS');
+  }
 
   function rateInfo() {
     if (state.currency === 'KGS') return { rate: RATE_ONE };
+    // Out of a car: its receipt rate (SPEC §4.3 «Курс записей машины»), never typed.
+    const receipt = receiptRate();
+    if (receipt) return { rate: receipt, receipt: true };
     if (state.typed.rate) return { rate: parseRate(state.typed.rate) || null, typed: true };
     const row = rateRowOn(state.currency, state.date);
     if (!row) return { rate: null };
@@ -673,13 +821,19 @@ export function renderNewRecord({ view, params, isCurrent }) {
     if (!(amountMinor() > 0)) return { field: 'amount', hint: 'Введите сумму' };
     if (state.kind === 'out') {
       const cat = category();
+      const fromCar = Boolean(sourceCar());
       if (!cat) return { field: 'category', hint: 'Выберите категорию' };
-      if (cat.party_required && !state.party_id) return { field: 'party', hint: 'Выберите, кому' };
-      if (cat.car_field && !state.car_id) return { field: 'object', hint: 'Выберите машину' };
+      // Out of a car: a contractor always (a legacy record of the import may have none).
+      if ((cat.party_required || (fromCar && !editRecord?.import_ref)) && !state.party_id) {
+        return { field: 'party', hint: fromCar ? 'Выберите, кому передали' : 'Выберите, кому' };
+      }
+      // On a car wallet the car is the wallet (ledger.js).
+      if (cat.car_field && !state.car_id && !fromCar) return { field: 'object', hint: 'Выберите машину' };
       if (cat.object_rule === 'required' && !state.object_id) return { field: 'object', hint: 'Выберите объект' };
       if (!state.debt && !state.wallet_id) return { field: 'wallet', hint: 'Выберите кошелёк' };
     } else if (state.kind === 'in') {
       if (!state.source) return { field: 'source', hint: 'Выберите, откуда деньги' };
+      if (carIn() && !state.wallet_id) return { field: 'wallet', hint: 'Выберите машину' };
       if (category(state.source)?.party_required && !state.party_id) return { field: 'party', hint: 'Выберите, от кого' };
       if (!state.wallet_id) return { field: 'wallet', hint: 'Выберите кошелёк' };
     } else if (state.kind === 'give') {
@@ -721,10 +875,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // The RecordDraft of what the form shows (plan 4.0). Every id is a real row: names are
   // written at «Добавить» (SPEC §6.2 «Добавить сразу»).
   function draft() {
+    const values = typedValues(state, { rateOnDate: rateRowOn, rateTyped: state.rateTyped });
+    // Out of a car the rate shown goes (ledger.js takes the receipt rate; a car without one
+    // yet: the typed or the day's rate, «Продано» for сом too).
+    if (sourceCar() && state.currency !== 'KGS') values.rate = rateInfo().rate ?? null;
     return buildDraft({
       ...state,
       id: editId,
-      ...typedValues(state, { rateOnDate: rateRowOn, rateTyped: state.rateTyped }),
+      ...values,
     }, { bossId: refs.boss?.id ?? null });
   }
 
@@ -743,10 +901,53 @@ export function renderNewRecord({ view, params, isCurrent }) {
     };
   }
 
-  // SPEC §7.2 for the draft, as ledger.js will check it: { errors, warnings }.
+  // SPEC §7.2 for the draft, as ledger.js will check it: { errors, warnings }. Stage 6: the
+  // car's records and the paid months from the store's records (a second receipt, the car's
+  // currency, a month paid twice); the template mode checks a template.
   function check() {
-    return checkRecord(draft(), {
-      today, refs: refs.all, balanceAt: balanceAt(), debtAt: debtAt(), excludeId: editId, before: editRecord,
+    const record = draft();
+    if (templateMode) return templateCheck(record);
+    return checkRecord(record, {
+      today,
+      refs: refs.all,
+      balanceAt: balanceAt(),
+      debtAt: debtAt(),
+      excludeId: editId,
+      before: editRecord,
+      carRecords: carRecordsAt(),
+      templatePaid: templatePaidAt(),
+    });
+  }
+
+  // The template mode (plan §5.2): the record's fields as checkRecord sees them today, no
+  // balances (a template moves no money yet), then checkTemplate's own rules (no car, no
+  // service category, the amount of «точная»).
+  function templateCheck(record) {
+    const { errors } = checkRecord(record, { today, refs: refs.all });
+    const own = checkTemplate({ draft: templateDraftOf(record) }, {
+      refs: refs.all, partial: true, stored: { amount_fixed: templateRow ? templateRow.amount_fixed !== false : true },
+    });
+    const more = own.errors.filter((error) => !errors.some((item) => item.field === error.field));
+    return { errors: [...errors, ...more], warnings: [] };
+  }
+
+  // ctx.carRecords of checkRecord (stage-6 plan §3.1): the live records of a car wallet
+  // (either side); null until the store has answered.
+  function carRecordsAt() {
+    if (!storeRecords) return null;
+    return (carId) => remember(`car|${carId}`, () => storeRecords.filter((row) => !row.deleted_at && (row.wallet_id === carId || row.to_wallet_id === carId)));
+  }
+
+  // ctx.templatePaid: the number of another live record paying that month, or null.
+  function templatePaidAt() {
+    if (!storeRecords) return null;
+    return (templateId, period, { excludeId = null } = {}) => remember(`paid|${templateId}|${period}|${excludeId ?? ''}`, () => {
+      let found = null;
+      for (const row of storeRecords) {
+        if (row.deleted_at || row.template_id !== templateId || row.period !== period || row.id === excludeId) continue;
+        if (!found || (row.number ?? 0) < (found.number ?? 0)) found = row;
+      }
+      return found?.number ?? null;
     });
   }
 
@@ -869,8 +1070,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function setKind(kind) {
-    // An edit never changes the kind (delete and enter anew, plan D6).
-    if (!kind || kind === state.kind || mode === 'edit' || waiting || drafting) return;
+    // An edit never changes the kind (delete and enter anew, plan D6); neither does a month
+    // of a regular payment nor a car mode (stage 6).
+    if (!kind || kind === state.kind || mode === 'edit' || waiting || drafting || kindFixed()) return;
     clearDebt(); // another kind leaves «Оплата долга», «Возврат займа», «Заём», «Возврат аванса»
     state.due_date = null;
     Object.assign(state, {
@@ -911,7 +1113,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
     state.party_id = record.party_id;
     state.object_id = state.objectManual ? objectFor(record.category_id, state.objectManual)
       : object(record.object_id)?.status === 'done' ? null : record.object_id;
-    state.car_id = wallet(record.car_id)?.archived ? null : record.car_id;
+    // The car of «Расход на машину» stays with a car category (stage 6), as the object does.
+    if (state.carManual && category(record.category_id)?.car_field) state.car_id = state.carManual;
+    else state.car_id = wallet(record.car_id)?.archived ? null : record.car_id;
     state.purpose_id = purpose(record.purpose_id)?.archived ? null : record.purpose_id;
     if (!state.walletManual && usable(record.wallet_id)) state.wallet_id = record.wallet_id;
     state.categoryOpen = false;
@@ -937,15 +1141,196 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function applySource(source) {
+    const wasCar = isCarIncome();
     clearDebt(); // «Заём» and «Возврат аванса» are left by another source
     state.source = source;
     state.party_id = null;
     state.object_id = null;
     state.purpose_id = null;
+    if (wasCar && !isCarIncome(source)) leaveCarIncome();
     if (source !== BOSS_SOURCE && category(source)?.code === 'accounting') {
       // By code; the stage-1 preview database has «Бухгалтерия» without one, so the norm stays a fallback.
       const accounting = refs.parties.find((row) => row.code === 'accounting') ?? refs.parties.find((row) => row.norm === 'бухгалтерия');
       state.party_id = accounting?.id ?? null;
+    }
+  }
+
+  // Cars and regular payments (stage-6 plan §5.2) ------------------------------------
+
+  // «Машина по бартеру»: the source of «Получили машину».
+  function isCarIncome(source = state.source) {
+    return Boolean(source) && source !== BOSS_SOURCE && category(source)?.code === 'car_income';
+  }
+
+  // «Получили машину»: an income «Машина по бартеру» into the car (its wallet and car_id).
+  function carIn() { return state.kind === 'in' && !state.debtKind && isCarIncome(); }
+
+  // The car an out or a move of the form comes from («Передать», «Зачесть работы»,
+  // «Вернули деньгами», «Продано» and their edits), else null.
+  function sourceCar() {
+    if (state.kind !== 'out' && state.kind !== 'move') return null;
+    const row = wallet(state.wallet_id);
+    return row?.kind === 'car' ? row : null;
+  }
+
+  // The car's receipt rate when the form's money comes out of it in its currency, else null.
+  function receiptRate() {
+    const car = sourceCar();
+    const rate = car?.car?.receipt_rate;
+    return car && car.currency === state.currency && Number.isSafeInteger(rate) && rate > 0 ? rate : null;
+  }
+
+  // The kind stays: a month of a regular payment, a car mode, «Получили машину» of the car
+  // card or the registry (the source chip «Машина» of a plain «Приход» does not lock it).
+  function kindFixed() {
+    return Boolean(state.template_id) || Boolean(sourceCar()) || (CAR_DRAFTS.has(draftType) && carIn());
+  }
+
+  // The chip «Машина» of «Приход»: «Получили машину», the car to choose.
+  function enterCarIn() {
+    if (carIn()) return;
+    clearDebt();
+    Object.assign(state, {
+      source: refs.carCategory?.id ?? null, party_id: null, object_id: null, purpose_id: null, wallet_id: null, car_id: null, walletManual: true,
+    });
+  }
+
+  // Out of «Получили машину» (another source, «Заём», another kind): a money wallet again.
+  function leaveCarIncome() {
+    Object.assign(state, { wallet_id: null, car_id: null, walletManual: false });
+    applyKindDefaults();
+  }
+
+  // The car of «Получили машину»: its wallet and its car_id. The form's currency stays (the
+  // car takes it with the receipt, SPEC §6.2).
+  function setReceiptCar(id) {
+    Object.assign(state, { wallet_id: id, car_id: id, walletManual: true });
+    if (state.flash === 'wallet') state.flash = null;
+  }
+
+  // The cars that have «Получили» already (an edit's own does not count), from the store's
+  // records (the newest ones until they are read): «Получили машину» offers the others.
+  function receiptCarIds() {
+    const list = storeRecords ?? readRecords;
+    return remember(`receipts|${storeRecords ? 'all' : 'read'}`,
+      () => new Set(list.filter((row) => row.id !== editId && isCarReceipt(row, refs.all)).map((row) => row.wallet_id)));
+  }
+
+  function freeCars() {
+    const taken = receiptCarIds();
+    return refs.cars.filter((row) => !taken.has(row.id));
+  }
+
+  // F6 «Машина» of «Получили машину»: the cars without «Получили»; «Добавить машину» takes
+  // the form's currency (addCarInline, SPEC §6.2 «валюта машины — валюта формы до «Получили»»).
+  function chooseReceiptCar() {
+    const allCars = carRows(refs.all.wallets.filter((row) => row.kind === 'car'));
+    const free = freeCars();
+    pickName({
+      title: 'Машина',
+      items: free.map(carItem),
+      creates: [{ label: 'Добавить машину', testid: 'picker-create', run: (name) => addCarInline(name, allCars) }],
+      createCheck: (name) => longName(name) ?? reviveCheck(allCars, name),
+      similar: (name) => similarTo(carRows(free), name).similar.map((row) => carItem(refs.walletById.get(row.id) ?? row)),
+    }).then((id) => {
+      if (!id) return;
+      setReceiptCar(id);
+      state.keypadOpen = false;
+      renderAll();
+    });
+  }
+
+  // «Кому» of «Передать» / «Зачесть работы»: the contractors of earlier transfers from any
+  // car (newest first), then the usual recent «Кто», up to 5; the chosen one in front.
+  function carWhoIds() {
+    const ids = recentKeys(refs.transfers, (row) => (offeredParty(row.party_id) ? row.party_id : null), WHO_CHIPS);
+    for (const id of whoIds(refs.expenses, { limit: WHO_CHIPS, offered: offeredParty, exclude: new Set(ids) })) {
+      if (ids.length < WHO_CHIPS) ids.push(id);
+    }
+    if (state.party_id && !ids.includes(state.party_id) && party(state.party_id)) ids.unshift(state.party_id);
+    return ids.slice(0, WHO_CHIPS);
+  }
+
+  // «От кого» of «Получили машину»: the buyers of earlier receipts, then the кто of incomes.
+  function buyerIds() {
+    const offered = (row) => (offeredParty(row.party_id) ? row.party_id : null);
+    const ids = recentKeys(refs.receipts, offered, WHO_CHIPS);
+    for (const id of recentKeys(refs.incomes, offered, WHO_CHIPS)) if (ids.length < WHO_CHIPS && !ids.includes(id)) ids.push(id);
+    if (state.party_id && !ids.includes(state.party_id) && party(state.party_id)) ids.unshift(state.party_id);
+    return ids.slice(0, WHO_CHIPS);
+  }
+
+  // The car's balance in its currency at the end of the record date, without the edited
+  // record; null until the store has answered.
+  function carBalance(car) {
+    const at = balanceAt();
+    return at ? at(car.id, car.currency, state.date, { excludeId: editId }) : null;
+  }
+
+  // «Разница по бартеру» of a move from a car in сом (SPEC §4.4, car-math carMoveKgs): what
+  // the car was received at minus what came for it; 0 for a legacy car and before «Получено».
+  function carDifference() {
+    const car = sourceCar();
+    if (!car || !isMove() || car.car?.legacy) return 0;
+    const amount = amountMinor();
+    const received = toAmountMinor();
+    const { rate } = rateInfo();
+    if (!(amount > 0) || !(received > 0) || !rate) return 0;
+    return carMoveKgs({
+      amount, currency: state.currency, to_amount: received, to_currency: state.to_currency, date: state.date, rate,
+    }, car.car, refs.all).difference_kgs;
+  }
+
+  // «Расход · М-банк · Офис · Аренда · 60 000 сом»: what a new template is (its sheet).
+  function templateSummary(record) {
+    const first = state.kind === 'in' && state.source === BOSS_SOURCE ? BOSS_SOURCE_LABEL : KIND_WORDS[state.kind];
+    const who = party(record.party_id);
+    const parts = record.kind === 'move'
+      ? [first, wallet(record.wallet_id)?.name, `→ ${wallet(record.to_wallet_id)?.name ?? ''}`]
+      : [first, wallet(record.wallet_id)?.name, category(record.category_id)?.short, who ? partyLabel(who.name) : null, purpose(record.purpose_id)?.name];
+    parts.push(formatMoney(record.amount ?? 0, record.currency));
+    return parts.filter(Boolean).join(' · ');
+  }
+
+  // The template mode's «Сохранить» (plan §5.2): a new template through the sheet of its
+  // name, day and months (addTemplate), or the draft of an existing one (updateTemplate);
+  // then the toast «Регулярный «…» сохранён / изменён · Отменить».
+  async function saveTemplate() {
+    const record = draft();
+    const own = templateDraftOf(record);
+    const undoing = (run) => () => run().catch((error) => toast(toLedgerError(error).message));
+    saving = true;
+    renderDock();
+    try {
+      if (templateRow) {
+        const result = await updateTemplate(templateRow.id, { draft: own });
+        if (isCurrent()) goBack('/templates');
+        if (!result.before) toast('Без изменений');
+        else {
+          toast(`Регулярный «${result.template.title}» изменён`, {
+            actionLabel: 'Отменить', onAction: undoing(() => undoTemplate(result.before, { after: result.template })),
+          });
+        }
+        return;
+      }
+      const fields = await openTemplateSheet({
+        title: templateTitle(record, refs.all), summary: templateSummary(record), today, heading: 'Новый регулярный',
+      });
+      if (!fields) {
+        saving = false;
+        if (isCurrent()) renderDock();
+        return;
+      }
+      const result = await addTemplate({ ...fields, draft: own });
+      if (isCurrent()) goBack('/templates');
+      toast(`Регулярный «${result.template.title}» сохранён`, { actionLabel: 'Отменить', onAction: undoing(() => undoAddTemplate(result)) });
+    } catch (error) {
+      saving = false;
+      const failure = toLedgerError(error);
+      toast(failure.message);
+      if (!isCurrent()) return;
+      if (failure.field && (KEYPAD_FIELDS.has(failure.field) || view.querySelector(`[data-field="${failure.field}"]`))) showProblem(failure.field);
+      else renderDock();
     }
   }
 
@@ -1073,10 +1458,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // The chip «Заём»: a borrow (кто and the loan come next).
   function enterBorrow() {
+    const wasCar = isCarIncome();
     clearDebt();
     Object.assign(state, {
       debtKind: 'borrow', source: refs.loanCategory?.id ?? null, party_id: null, object_id: null, purpose_id: null,
     });
+    if (wasCar) leaveCarIncome();
   }
 
   // Live loans of a party in a currency that are still open at the record date (a loan
@@ -1392,7 +1779,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
       similar: (name) => similarTo(refs.parties, name, { party: true }).similar.map(nameItem),
     }).then((id) => {
       if (!id) return;
-      if (state.kind === 'out') applyParty(id);
+      // Out of a car «Кому» is the contractor only: category, «за что», object stay (plan §5.2).
+      if (state.kind === 'out' && sourceCar()) state.party_id = id;
+      else if (state.kind === 'out') applyParty(id);
       else setInParty(id);
       if (state.flash === 'party') state.flash = null;
       state.keypadOpen = false;
@@ -1769,6 +2158,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
       showProblem(gap.field);
       return;
     }
+    if (templateMode) {
+      await saveTemplate();
+      return;
+    }
     const payload = draft();
     saving = true;
     renderDock();
@@ -1792,18 +2185,22 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   // The save toast. «Отменить» deletes the record only: rows added in the form stay
   // (adding is not undone, SPEC §8.3) — but a loan this borrow opened goes with it
-  // (plan §5.2: deleteRecord dropLoan).
-  function announce({ record, before, loan = null }) {
+  // (plan §5.2: deleteRecord dropLoan). Stage 6: what the write did to the other records
+  // and the card of a car (a receipt re-prices them) goes back with it (revert, plan §3.2).
+  function announce({
+    record, before, loan = null, repriced = [], cars = [],
+  }) {
     const undo = (run) => () => run().catch((error) => toast(toLedgerError(error).message));
+    const revert = { repriced, cars };
     if (mode === 'edit') {
       if (!before) toast('Без изменений');
-      else toast(`Изменено: № ${record.number}`, { actionLabel: 'Отменить', onAction: undo(() => undoUpdate(before, { after: record })) });
+      else toast(`Изменено: № ${record.number}`, { actionLabel: 'Отменить', onAction: undo(() => undoUpdate(before, { after: record, revert })) });
       return;
     }
     const named = loan ? { ...refs.all, loanById: new Map([...refs.all.loanById, [loan.id, loan]]) } : refs.all;
     toast(toastText(record, named), {
       actionLabel: 'Отменить',
-      onAction: undo(() => deleteRecord(record.id, loan ? { reason: 'Отменено', dropLoan: loan.id } : { reason: 'Отменено' })),
+      onAction: undo(() => deleteRecord(record.id, loan ? { reason: 'Отменено', dropLoan: loan.id, revert } : { reason: 'Отменено', revert })),
     });
   }
 
@@ -1859,8 +2256,17 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function renderHead() {
     modeBox.replaceChildren();
-    // A pay or a repay is never «В долг»: the radio goes (plan §5.2).
-    if (state.kind === 'out' && !waiting && !state.debtKind) {
+    // The template mode has a title instead of «Оплачено | В долг» and no date (stage 6).
+    if (templateMode) {
+      modeBox.append(el('h1', { class: 'nr-title', 'data-testid': 'form-title' }, templateRow ? `Регулярный: ${templateRow.title}` : 'Новый регулярный'));
+    }
+    // A car mode has no «Оплачено | В долг»: its action stands there (stage 6).
+    if (CAR_DRAFTS.has(draftType) && (draftType === 'car_in' ? carIn() : sourceCar())) {
+      modeBox.append(el('h1', { class: 'nr-title', 'data-testid': 'form-title' }, CAR_TITLES[draftType]));
+    }
+    // A pay or a repay is never «В долг»: the radio goes (plan §5.2); neither has a car
+    // mode nor a template.
+    if (state.kind === 'out' && !waiting && !state.debtKind && !templateMode && !sourceCar()) {
       const option = (debt, label) => el('button', {
         class: `nr-mode-option${state.debt === debt ? ' selected' : ''}`,
         type: 'button',
@@ -1876,6 +2282,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
       modeBox.append(el('div', { class: 'nr-mode', role: 'radiogroup', 'aria-label': 'Оплата' }, option(false, 'Оплачено'), option(true, 'В долг')));
     }
 
+    dateButton.hidden = templateMode;
     const yesterday = addDays(today, -1);
     const label = state.date === today ? 'Сегодня' : state.date === yesterday ? 'Вчера' : formatDate(state.date);
     dateButton.classList.toggle('past', state.date !== today);
@@ -1883,10 +2290,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
     dateButton.replaceChildren(el('span', {}, label));
     dateButton.insertAdjacentHTML('beforeend', CHEVRON);
 
+    const fixed = mode === 'edit' || (Boolean(refs) && !waiting && kindFixed());
     kindsBar.replaceChildren(...KINDS.map((kind) => {
       const selected = !waiting && state.kind === kind.key;
-      // An edit shows its kind; the others cannot be chosen (plan D6).
-      const locked = mode === 'edit' && !selected;
+      // An edit shows its kind; the others cannot be chosen (plan D6) — nor in a car mode
+      // or a month of a regular payment (stage 6).
+      const locked = fixed && !selected;
       return el('button', {
         class: `segment${selected ? ' selected' : ''}`,
         type: 'button',
@@ -1930,6 +2339,12 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function rateLine() {
     if (!needsRate()) return null;
     const info = rateInfo();
+    // Out of a car: «по 87,50 · курс получения», not typed (stage 6).
+    if (info.receipt) {
+      const kgs = toKgs(amountMinor(), info.rate);
+      return el('p', { class: 'nr-rate fixed', 'data-testid': 'rate', 'aria-label': `Курс получения машины: ${formatRate(info.rate)}` },
+        `по ${formatRate(info.rate)} · курс получения`, kgs > 0 && el('span', { class: 'nr-rate-kgs' }, ` · ≈\u00a0${formatMoney(kgs, 'KGS')}`));
+    }
     const active = state.keypadOpen && state.target === 'rate';
     const kgs = rates().amountKgs;
     let text;
@@ -1957,6 +2372,10 @@ export function renderNewRecord({ view, params, isCurrent }) {
 
   function wordsLine() {
     const amount = amountMinor();
+    // An approximate regular payment: «Обычно ≈ 2 500 сом» until the amount is typed (stage 6).
+    if (!(amount > 0) && state.usualAmount) {
+      return el('p', { class: 'nr-words nr-usual', 'data-testid': 'usual-amount' }, `Обычно ≈ ${formatMoney(state.usualAmount, state.currency)}`);
+    }
     // By the som value: a foreign amount without a rate shows no words yet.
     const kgs = rates().amountKgs ?? (state.currency === 'KGS' ? amount : null);
     const show = amount > 0 && kgs != null && kgs >= WORDS_FROM_KGS;
@@ -2002,20 +2421,33 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const sub = [rateLine(), wordsLine()].filter(Boolean);
     // A draft's amount stays «…» until its numbers are in (no half-filled amount flashes).
     const repaySum = state.debtKind === 'repay' && repayInLoanCurrency(state);
+    const car = sourceCar();
     const nodes = [amountBox({
       target: 'amount',
       typed: repaySum ? typedOf(amountMinor()) : state.typed.amount,
       currency: state.currency,
+      // «Получили машину»: the amount is the car's valuation (stage 6).
+      label: carIn() ? 'Оценка' : null,
       sub,
       testid: 'amount',
       mirror: drafting ? '…' : null,
       opens: repaySum ? 'principal' : 'amount',
     })];
-    const row = el('div', { class: 'nr-money-row' }, el('div', { class: 'nr-currencies' }, ...currencyChips('currency', state.wallet_id)));
-    const prefix = state.kind === 'in' ? 'в' : 'из';
-    if (!(state.kind === 'out' && state.debt)) row.append(walletChip('wallet_id', prefix, 'wallet'));
-    else row.append(el('span', { class: 'nr-debt-note' }, 'без кошелька'));
-    nodes.push(row);
+    if (car) {
+      // Out of a car: no wallet and no currency to choose, the car's balance instead (stage 6).
+      const left = carBalance(car);
+      nodes.push(el('p', { class: 'nr-car-line', 'data-testid': 'form-car' },
+        el('span', { class: 'nr-car-name' }, `Из машины «${car.name}»`),
+        left !== null && el('span', { class: 'nr-car-left' }, `\u00a0· остаток ${formatMoney(left, car.currency)}`)));
+    } else {
+      const row = el('div', { class: 'nr-money-row' }, el('div', { class: 'nr-currencies' }, ...currencyChips('currency', state.wallet_id)));
+      const prefix = state.kind === 'in' ? 'в' : 'из';
+      // «Получили машину» goes into the car chosen above the keypad: no wallet line.
+      if (carIn()) row.classList.add('no-wallet');
+      else if (!(state.kind === 'out' && state.debt)) row.append(walletChip('wallet_id', prefix, 'wallet'));
+      else row.append(el('span', { class: 'nr-debt-note' }, 'без кошелька'));
+      nodes.push(row);
+    }
     nodes.push(...debtFields());
 
     if (isMove()) {
@@ -2023,7 +2455,11 @@ export function renderNewRecord({ view, params, isCurrent }) {
       const received = toAmountMinor();
       let note = ' ';
       let warn = false;
-      if (isExchange()) {
+      const difference = car ? carDifference() : 0;
+      if (car) {
+        // A move from a car: its «Разница по бартеру», live; nothing at 0 (stage 6).
+        if (difference) note = `Разница по бартеру: ${formatMoney(difference, 'KGS')}`;
+      } else if (isExchange()) {
         const foreign = state.to_currency === 'KGS' ? { code: state.currency, rate: ownRate } : { code: state.to_currency, rate: toRate };
         if (foreign.rate && received > 0) note = `курс ${symbolOf(foreign.code)} ${formatRate(foreign.rate)}`;
       } else if (state.typed.to_amount) {
@@ -2042,7 +2478,9 @@ export function renderNewRecord({ view, params, isCurrent }) {
         testid: 'to-amount',
         mirror: sameCurrencyMove() && !state.typed.to_amount ? displayTyped(state.typed.amount) || '0' : null,
         extra: walletChip('to_wallet_id', 'в', 'to-wallet'),
-        sub: [el('p', { class: `nr-received-note${warn ? ' warn' : ''}` }, note)],
+        sub: [el('p', {
+          class: `nr-received-note${warn ? ' warn' : ''}`, 'data-testid': difference ? 'form-car-diff' : null,
+        }, note)],
       }));
     }
     moneyBlock.replaceChildren(...nodes);
@@ -2096,6 +2534,23 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // The card of a pay, refund or repay between the header and the amount (plan §5.2).
   function renderCard() {
     const kind = state.debtKind;
+    // A month of a regular payment (stage 6): «Аренда офиса · за январь 2027» under the head.
+    if (refs && !waiting && !kind && state.template_id) {
+      const row = refs.all.templateById.get(state.template_id);
+      cardBox.replaceChildren(el('p', { class: 'nr-template-line', 'data-testid': 'form-template' },
+        el('span', { class: 'nr-template-title' }, row?.title ?? 'Регулярный платёж'),
+        el('span', { class: 'nr-template-month' }, `\u00a0· за ${monthLabel(state.period)}`)));
+      return;
+    }
+    // «Расход на машину» (stage 6): the car it is for, on the first screen (its chips are
+    // under the keypad).
+    const costCar = draftType === 'car_cost' && refs && !waiting && !kind && state.kind === 'out' && category()?.car_field
+      ? wallet(state.car_id) : null;
+    if (costCar) {
+      cardBox.replaceChildren(el('p', { class: 'nr-template-line', 'data-testid': 'form-cost-car' },
+        el('span', { class: 'nr-template-title' }, `На машину «${costCar.name}»`)));
+      return;
+    }
     if (!refs || waiting || !kind || kind === 'borrow') {
       cardBox.replaceChildren();
       return;
@@ -2221,10 +2676,38 @@ export function renderNewRecord({ view, params, isCurrent }) {
     quick.replaceChildren(...groups.filter(Boolean));
   }
 
+  // «Недавние» of «Расход на машину» while its car category stays: only car expenses, so a
+  // combination keeps the car (review ux-2); else every expense.
+  // (The cache sits on the hoisted function: the first render runs before later `let`s.)
+  function recentSource() {
+    if (!(draftType === 'car_cost' && state.carManual && category()?.car_field)) return refs.expenses;
+    if (recentSource.cache?.from !== refs.expenses) {
+      recentSource.cache = { from: refs.expenses, rows: refs.expenses.filter((row) => category(row.category_id)?.car_field) };
+    }
+    return recentSource.cache.rows;
+  }
+
   function quickOut() {
     // A pay or a repay: the card above says who; «Недавние» and «Кому» are a plain expense's.
     if (state.debtKind) return [];
-    const combos = recentCombos(refs.expenses, { limit: RECENT_CHIPS, cutoff: refs.cutoff, offered: offeredCombo });
+    // Out of a car (stage 6): no «Недавние» (a combination would take another wallet); a
+    // «Кому» chip sets the contractor only (plan §5.2).
+    if (sourceCar()) {
+      const who = carWhoIds().map((id) => chip({
+        label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
+        onClick: choose(() => { state.party_id = id; }),
+      }));
+      return [chipGroup({
+        label: 'Кому',
+        chips: who,
+        action: groupAction('Ещё…', () => chooseParty(), { testid: 'who-more', ariaLabel: 'Ещё: поиск и новый' }),
+        rows: 2,
+        testid: 'who-group',
+        field: 'party',
+        invalid: state.flash === 'party',
+      })];
+    }
+    const combos = recentCombos(recentSource(), { limit: RECENT_CHIPS, cutoff: refs.cutoff, offered: offeredCombo });
     const recent = combos.map(({ record }) => {
       const who = party(record.party_id);
       const where = record.car_id ? wallet(record.car_id)?.name : object(record.object_id)?.name;
@@ -2268,7 +2751,7 @@ export function renderNewRecord({ view, params, isCurrent }) {
   // Вернуть заём ›» — one button each, after the keypad has folded (the chips over the
   // keypad never move). Not tapped: a plain expense.
   function debtHints() {
-    if (state.keypadOpen || state.debt || mode === 'edit' || !state.party_id || !storeRecords) return [];
+    if (state.keypadOpen || state.debt || mode === 'edit' || templateMode || !state.party_id || !storeRecords) return [];
     const who = party(state.party_id);
     if (!who) return [];
     const name = partyLabel(who.name);
@@ -2319,14 +2802,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
   function quickIn() {
     // An edit of an income whose category is no longer a shown source keeps it as a chip.
     const shown = [...refs.inSources];
-    const current = state.source !== BOSS_SOURCE && state.debtKind !== 'borrow' ? category(state.source) : null;
+    const current = state.source !== BOSS_SOURCE && state.debtKind !== 'borrow' && !isCarIncome() ? category(state.source) : null;
     if (current && !shown.includes(current)) shown.push(current);
     // An edit keeps its kind (SPEC §7.3): «Шеф дал» is a move, the other sources are incomes,
     // so an edit cannot cross between them — the same lock as the kinds row (plan D6). A
     // borrow («Заём») and a refund of an advance keep theirs too (stage 5).
     let editSide = null;
     if (mode === 'edit') {
-      editSide = state.debtKind === 'borrow' ? 'loan' : state.debtKind === 'refund' ? 'refund' : state.source === BOSS_SOURCE ? 'boss' : 'in';
+      editSide = state.debtKind === 'borrow' ? 'loan' : state.debtKind === 'refund' ? 'refund' : state.source === BOSS_SOURCE ? 'boss' : carIn() ? 'car' : 'in';
     }
     const borrow = state.debtKind === 'borrow';
     const sourceChip = (side, { onClick, ...options }) => {
@@ -2338,13 +2821,14 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const inChip = (row) => sourceChip(state.debtKind === 'refund' && row === category(state.source) ? 'refund' : 'in', {
       label: row.name, selected: !borrow && state.source === row.id, testid: `source-${row.code ?? row.id}`, onClick: choose(() => applySource(row.id)),
     });
-    // «Шеф дал» right after the app's own sources, then «Заём» (stage 5), the user's
-    // categories after them: what is there on day one never moves under the keypad,
-    // however many sources are added.
+    // «Шеф дал» right after the app's own sources, then «Заём» (stage 5) and «Машина»
+    // (stage 6), the user's categories after them: what is there on day one never moves
+    // under the keypad, however many sources are added. A template has no loans or cars.
     const sources = [
       ...shown.filter((row) => row.code).map(inChip),
       refs.boss && sourceChip('boss', { label: BOSS_SOURCE_LABEL, selected: state.source === BOSS_SOURCE, testid: 'source-boss', onClick: choose(() => applySource(BOSS_SOURCE)) }),
-      refs.loanCategory && sourceChip('loan', { label: 'Заём', selected: borrow, testid: 'source-loan', onClick: choose(() => { if (!borrow) enterBorrow(); }) }),
+      refs.loanCategory && !templateMode && sourceChip('loan', { label: 'Заём', selected: borrow, testid: 'source-loan', onClick: choose(() => { if (!borrow) enterBorrow(); }) }),
+      refs.carCategory && !templateMode && sourceChip('car', { label: 'Машина', selected: carIn(), testid: 'source-car', onClick: choose(() => enterCarIn()) }),
       ...shown.filter((row) => !row.code).map(inChip),
     ].filter(Boolean);
     // «+ Категория» sits in the header, so the source chips above the keypad never move
@@ -2358,6 +2842,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
     const source = category(state.source);
     if (borrow) {
       groups.push(...borrowGroups());
+    } else if (carIn()) {
+      groups.push(...carInGroups());
     } else if (state.source === BOSS_SOURCE) {
       groups.push(el('p', { class: 'nr-line' }, `Из кошелька «${refs.boss?.name ?? 'Шеф'}» в «${wallet(state.wallet_id)?.name ?? '…'}», запишется в «Должны шефу».`));
     } else if (source && source.code !== 'accounting') {
@@ -2379,9 +2865,42 @@ export function renderNewRecord({ view, params, isCurrent }) {
         field: 'party',
         invalid: state.flash === 'party',
       }));
-      if (source.code === 'supplier_refund') groups.push(refundToggle());
+      if (source.code === 'supplier_refund' && !templateMode) groups.push(refundToggle());
     }
     return groups.filter(Boolean);
+  }
+
+  // «Получили машину» (stage 6): the car — those without «Получили» yet, «+ Машина» adds one
+  // in the form's currency — then «От кого», the buyer (required).
+  function carInGroups() {
+    const free = freeCars();
+    let shown = free.slice(0, OBJECT_CHIPS);
+    const chosen = wallet(state.wallet_id);
+    if (chosen?.kind === 'car' && !shown.some((row) => row.id === chosen.id)) shown = [chosen, ...shown].slice(0, OBJECT_CHIPS);
+    const cars = shown.map((row) => chip({
+      label: row.name, title: row.car?.title, selected: state.wallet_id === row.id, testid: 'car', onClick: choose(() => setReceiptCar(row.id)),
+    }));
+    const more = free.length > 0
+      ? groupAction('Ещё…', () => chooseReceiptCar(), { testid: 'car-more', ariaLabel: 'Ещё машины и новая' })
+      : groupAction('+ Машина', () => chooseReceiptCar(), { testid: 'car-more', ariaLabel: 'Добавить машину' });
+    const who = buyerIds().map((id) => chip({
+      label: partyLabel(party(id)?.name ?? ''), title: party(id)?.name, selected: state.party_id === id, testid: 'who',
+      onClick: choose(() => setInParty(id)),
+    }));
+    return [
+      chipGroup({
+        label: 'Машина', chips: cars, action: more, rows: 2, testid: 'cars', field: 'wallet', invalid: state.flash === 'wallet',
+      }),
+      chipGroup({
+        label: 'От кого',
+        chips: who,
+        action: groupAction('Ещё…', () => chooseParty('От кого'), { testid: 'who-more', ariaLabel: 'Ещё: поиск и новый' }),
+        rows: 2,
+        testid: 'who-group',
+        field: 'party',
+        invalid: state.flash === 'party',
+      }),
+    ];
   }
 
   // «От кого» of an income. Another кто leaves «Возврат аванса» (its toggle shows again
@@ -2527,6 +3046,8 @@ export function renderNewRecord({ view, params, isCurrent }) {
   }
 
   function quickMove() {
+    // A move from a car (stage 6): no «Недавние», no «Вернули шефу» — the car is the «откуда».
+    if (sourceCar()) return [];
     const keys = recentKeys(refs.moves.filter((row) => usable(row.wallet_id) && usable(row.to_wallet_id)),
       (row) => `${row.wallet_id}|${row.currency}|${row.to_wallet_id}|${row.to_currency}`, PAIR_CHIPS);
     let pairSelected = false;
@@ -2636,11 +3157,26 @@ export function renderNewRecord({ view, params, isCurrent }) {
     });
   }
 
+  // The «Машина» chips: cars still in work first (no «Получили» yet, held, handed over), the
+  // closed and sold ones after them, each part by position — however many old cars pile up,
+  // the ones a cost is for stay on the chips (stage 6, cars.js status). Once per refs.
+  function carChipRows() {
+    let rows = carOrders.get(refs);
+    if (!rows) {
+      const states = carStates(refs.live, refs.all, today);
+      const over = (row) => ['closed', 'sold'].includes(states.get(row.id)?.status);
+      rows = [...refs.cars.filter((row) => !over(row)), ...refs.cars.filter(over)];
+      carOrders.set(refs, rows);
+    }
+    return rows;
+  }
+
   function carGroup() {
-    const chips = refs.cars.slice(0, OBJECT_CHIPS).map((row) => chip({
+    const shown = carChipRows().slice(0, OBJECT_CHIPS);
+    const chips = shown.map((row) => chip({
       label: row.name, title: row.car?.title, selected: state.car_id === row.id, testid: 'car', onClick: choose(() => { state.car_id = row.id; }),
     }));
-    if (state.car_id && !refs.cars.slice(0, OBJECT_CHIPS).some((row) => row.id === state.car_id) && wallet(state.car_id)) {
+    if (state.car_id && !shown.some((row) => row.id === state.car_id) && wallet(state.car_id)) {
       const row = wallet(state.car_id);
       chips.push(chip({ label: row.name, title: row.car?.title, selected: true, testid: 'car', onClick: choose(() => {}) }));
     }
@@ -2754,13 +3290,16 @@ export function renderNewRecord({ view, params, isCurrent }) {
       card.append(tagGroup());
     } else if (state.kind === 'out') {
       const cat = category();
+      // Out of a car (stage 6): the car is the wallet — no wallet chips, no car to choose.
+      const fromCar = Boolean(sourceCar());
       if (!cat || state.categoryOpen) {
         card.append(categoryGroup());
-        if (cat) card.append(walletGroup());
+        if (cat && !fromCar) card.append(walletGroup());
       } else card.append(summaryRow());
       if (state.debt) card.append(dueRow(state.due_date));
-      if (cat?.car_field) card.append(carGroup());
-      else if (!cat || cat.object_rule !== 'hidden') card.append(objectGroup());
+      if (cat?.car_field) {
+        if (!fromCar) card.append(carGroup());
+      } else if (!cat || cat.object_rule !== 'hidden') card.append(objectGroup());
       card.append(purposeGroup(), tagGroup(), qtyRow());
     } else if (state.kind === 'in') {
       const source = category(state.source);
@@ -2773,7 +3312,26 @@ export function renderNewRecord({ view, params, isCurrent }) {
     } else {
       card.append(tagGroup());
     }
-    details.replaceChildren(card, noteInput);
+    details.replaceChildren(card, noteInput, noteHintsBox);
+    renderNoteHints();
+  }
+
+  // Up to 3 past notes of the кто while the note is empty or being typed; a tap puts the text in.
+  function renderNoteHints() {
+    const typed = noteInput.value;
+    const show = Boolean(refs) && !waiting && Boolean(state.party_id) && (!typed.trim() || document.activeElement === noteInput);
+    const hints = show ? noteHints(refs.live, state.party_id, typed, { excludeId: editId }) : [];
+    noteHintsBox.replaceChildren(...hints.map((text) => chip({
+      label: text,
+      testid: 'note-hint',
+      onClick: () => {
+        noteInput.value = text;
+        state.note = text;
+        renderNoteHints();
+        renderDock();
+      },
+    })));
+    noteHintsBox.hidden = hints.length === 0;
   }
 
   // «Отдать до · без срока ▾» (`due-date`) of a credit and of a new loan (plan §5.2).

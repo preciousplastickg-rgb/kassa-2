@@ -2,7 +2,9 @@
 // Объекты, Метки, and the card of one row (dir-categories.js uses it for «за что»).
 // Stage 3 (plan 2.9): «Объединить с…» in the card of кто, «за что» and метки.
 // 0.4.4 (SPEC §8.3 «Машины в справочниках»): Машины — the list and the card of a car
-// (its object, full title, note); the barter flows of a car come in stage 6.
+// (its object, full title, note). Stage 6 (SPEC §8.3 «Окно машины на этапе 6», plan D14):
+// the car window also edits «Квартира», «VIN / номер», «Где стоит» (each with «Отменить»)
+// and opens the car card («Карточка ›»); the barter flows live on the car card (car.js).
 // Screens never write to the database themselves: every change goes through dict.js
 // or ledger.js (invariant 4), and a screen re-renders only while it is still shown.
 import { SERVICE_CATEGORY_CODES, db, getSettings } from '../db.js';
@@ -481,6 +483,72 @@ async function carObjectFlow(row, objects) {
   });
 }
 
+const cleanText = (value) => String(value ?? '').trim();
+// dict.js limits of the car card's texts (plan §3.4).
+const CAR_APARTMENT_MAX = 20;
+const CAR_PLATE_MAX = 40;
+const CAR_LOCATION_MAX = 60;
+
+// «Квартира», «VIN / номер» of a car (stage 6): a text in row.car through dict.updateEntry;
+// «Отменить» writes the old value back the same way (plan §3.4).
+async function editCarTextFlow(row, { field, title, maxLength }) {
+  const before = row.car?.[field] ?? '';
+  const value = await openNameSheet({
+    title, value: before, placeholder: title, maxLength, allowEmpty: true,
+  });
+  if (value === undefined || value === before) return;
+  await updateEntry('wallets', row.id, { [field]: value });
+  refreshActive();
+  toast('Сохранено', {
+    actionLabel: 'Отменить',
+    onAction: () => attempt(async () => {
+      await updateEntry('wallets', row.id, { [field]: before });
+      refreshActive();
+    }),
+  });
+}
+
+const LOCATION_PRESETS = [
+  { place: 'У распорядителя', testid: 'location-keeper' },
+  { place: 'У шефа', testid: 'location-boss' },
+];
+const LOCATION_OTHER = Symbol('other');
+
+// «Где стоит» of a car (SPEC §6.4 «Карточка машины», §8.3 «Окно машины на этапе 6»): «У
+// распорядителя», «У шефа», the places other cars stand (and stood) at, «Другое…» → a typed
+// place, «Не указано» clears it. dict.updateEntry writes it with its audit row; the toast
+// «Где стоит: У шефа · Отменить» writes the old place back. cars: the car rows (their
+// row.car.location), read before the tap so the sheet opens in it.
+export async function carLocationFlow(row, cars = []) {
+  const current = row.car?.location ?? '';
+  const presets = new Set(LOCATION_PRESETS.map((item) => normalizeName(item.place)));
+  const earlier = [...new Set(cars.map((car) => cleanText(car.car?.location)).filter(Boolean))]
+    .filter((place) => !presets.has(normalizeName(place)))
+    .sort((a, b) => a.localeCompare(b, 'ru'));
+  const options = [
+    ...LOCATION_PRESETS.map((item) => ({ value: item.place, label: item.place, testid: item.testid })),
+    ...earlier.map((place) => ({ value: place, label: place, testid: 'location-place' })),
+    { value: LOCATION_OTHER, label: 'Другое…', testid: 'location-other' },
+    current && { value: '', label: 'Не указано', testid: 'location-none' },
+  ].filter(Boolean);
+  let place = await openOptionsSheet({ title: 'Где стоит', options, value: current });
+  if (place === LOCATION_OTHER) {
+    place = await openNameSheet({
+      title: 'Где стоит', value: '', placeholder: 'Где стоит', maxLength: CAR_LOCATION_MAX,
+    });
+  }
+  if (place === undefined || place === current) return;
+  await updateEntry('wallets', row.id, { location: place });
+  refreshActive();
+  toast(`Где стоит: ${place || 'не указано'}`, {
+    actionLabel: 'Отменить',
+    onAction: () => attempt(async () => {
+      await updateEntry('wallets', row.id, { location: current });
+      refreshActive();
+    }),
+  });
+}
+
 // «Полное название»: what the form's car picker shows. Empty → the name.
 async function editCarTitleFlow(row) {
   const cars = scopeRows('wallets', { kind: 'car' });
@@ -541,9 +609,11 @@ async function cardData(table, id) {
   const openings = table === 'wallets' && !car ? await walletOpenings(id) : [];
   const place = table === 'wallets' ? await orderPlace(table, row) : null;
   const mergeItems = await mergeTargets(table, row);
-  // A car: the objects for its fact and the «Объект машины» picker (opened in the tap).
+  // A car: the objects for its fact and the «Объект машины» picker (opened in the tap), and
+  // the places of all cars for «Где стоит».
   const objects = car ? await db.objects.toArray() : [];
-  return { row, deletable, usage, openings, place, mergeItems, objects };
+  const cars = car ? await db.wallets.where('kind').equals('car').toArray() : [];
+  return { row, deletable, usage, openings, place, mergeItems, objects, cars };
 }
 
 function fact(label, value, { action = null, onClick = null, testid = null } = {}) {
@@ -562,8 +632,8 @@ function actionButton(action, label, onClick, { danger = false } = {}) {
 
 const empty = (text) => el('span', { class: 'entry-empty' }, text);
 
-function cardContent(table, data, { sheet, refill }) {
-  const { row, deletable, usage, openings, place, mergeItems, objects } = data;
+function cardContent(table, data, { sheet, refill, cardLink = true }) {
+  const { row, deletable, usage, openings, place, mergeItems, objects, cars } = data;
   const archived = isArchived(table, row);
   const car = isCarRow(table, row);
   const locked = isLocked(table, row);
@@ -584,6 +654,19 @@ function cardContent(table, data, { sheet, refill }) {
     }));
     facts.push(fact('Полное название', row.car?.title || row.name, {
       action: 'edit-car-title', testid: 'card-car-title', onClick: then(() => editCarTitleFlow(row)),
+    }));
+    facts.push(fact('Квартира', row.car?.apartment || empty('нет'), {
+      action: 'edit-car-apartment',
+      testid: 'entry-car-apartment',
+      onClick: then(() => editCarTextFlow(row, { field: 'apartment', title: 'Квартира', maxLength: CAR_APARTMENT_MAX })),
+    }));
+    facts.push(fact('VIN / номер', row.car?.plate_vin || empty('нет'), {
+      action: 'edit-car-plate',
+      testid: 'entry-car-plate',
+      onClick: then(() => editCarTextFlow(row, { field: 'plate_vin', title: 'VIN / номер', maxLength: CAR_PLATE_MAX })),
+    }));
+    facts.push(fact('Где стоит', row.car?.location || empty('не указано'), {
+      action: 'edit-car-location', testid: 'entry-car-location', onClick: then(() => carLocationFlow(row, cars)),
     }));
     facts.push(fact('Заметка', row.note || empty('нет'), {
       action: 'edit-note',
@@ -661,8 +744,9 @@ function cardContent(table, data, { sheet, refill }) {
   if (locked) notes.push(el('p', { class: 'entry-note' }, ONLY_RENAME));
   else if (!deletable) notes.push(el('p', { class: 'entry-note', 'data-testid': 'protected-note' }, PROTECTED_NOTE));
 
-  // «Карточка ›» (stage 5, plan §5.4): wallets, people and parties, never a car.
-  const cardPath = entryCardPath(table, row);
+  // «Карточка ›» (stage 5, plan §5.4): wallets, people and parties; a car its car card
+  // (stage 6, D14) — not in the window opened from that card (cardLink false).
+  const cardPath = cardLink ? entryCardPath(table, row) : null;
   return [
     cardPath && el('div', { class: 'entry-list' }, el('button', {
       class: 'list-action entry-action', type: 'button', 'data-testid': 'entry-open-card', onClick: () => { sheet.close(); navigate(cardPath); },
@@ -677,8 +761,9 @@ function cardContent(table, data, { sheet, refill }) {
 let cardOpening = false;
 
 // The card of one row: facts, then what can be done with it. Data is read before the
-// sheet opens, so the sheet appears whole; a second tap meanwhile is ignored.
-export async function openEntryCard(table, row) {
+// sheet opens, so the sheet appears whole; a second tap meanwhile is ignored. cardLink:
+// false hides «Карточка ›» (the window opened from that card, «Карточка машины»).
+export async function openEntryCard(table, row, { cardLink = true } = {}) {
   if (cardOpening) return;
   cardOpening = true;
   let data;
@@ -694,7 +779,7 @@ export async function openEntryCard(table, row) {
   }
   const body = el('div', { class: 'edit-sheet entry-card', 'data-testid': 'entry-card' });
   const sheet = openSheet({ title: data.row.name, body });
-  const fill = (next) => body.replaceChildren(...cardContent(table, next, { sheet, refill }).filter(Boolean));
+  const fill = (next) => body.replaceChildren(...cardContent(table, next, { sheet, refill, cardLink }).filter(Boolean));
   async function refill() {
     const next = await cardData(table, row.id);
     if (next) fill(next);

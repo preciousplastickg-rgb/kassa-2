@@ -5,8 +5,10 @@
 .home-blocks:empty, .home-slot:empty { display: none; }
 .home-block { display: flex; flex-direction: column; gap: 6px; }
 
-/* The head: the fold toggle takes the width, the block's own control sits beside it. */
-.block-head-row { display: flex; align-items: center; gap: 8px; min-height: var(--tap); }
+/* The head: the fold toggle takes the width, the block's own control sits beside it; a total
+   that does not fit beside the title drops under it, at the right (never mid-row). */
+.block-head-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-height: var(--tap); }
+.block-head-row > .home-block-total { margin-left: auto; }
 .home-block-head {
   flex: 1 1 auto;
   min-width: 0;
@@ -147,3 +149,39 @@ a.home-block-total::after { content: "\a0›"; }
 .owe-button:active { opacity: .6; }
 .home-owe-all { flex: 1 1 auto; min-height: var(--tap); display: flex; align-items: center; color: var(--accent); font-weight: 600; font-size: 15px; }
 .home-owe-all:active { opacity: .6; }
+
+/* Stage 6 (SPEC §6.1 «Блоки этапа 6», plan §5.3) -------------------------------------- */
+
+/* The swipe action «Пропустить» of «К оплате» and of a template's months (js/ui/swipe-row.js
+   tone 'warn'); the row in front of it is opaque, like the journal's record rows. */
+.swipe-warn { background: var(--warn-soft); color: var(--warn-ink); }
+/* «Пропустить» is the longest action word: a little smaller, with air at both edges of the 88 px. */
+.swipe-warn .swipe-label { padding: 0 5px; font-size: 13px; }
+.swipe-row > .due-row, .swipe-row > .tm-row { position: relative; z-index: 1; background: var(--surface); }
+.swipe-row.dragging > .due-row, .swipe-row.open > .due-row,
+.swipe-row.dragging > .tm-row, .swipe-row.open > .tm-row { background: var(--surface); }
+
+/* «К оплате»: the card holds swipe rows edge to edge (their own 16 px inside); «Все — N ›»
+   under them gets the same inset line as the rows between each other (css/journal.css). */
+.card > .due-list { padding-left: 0; padding-right: 0; }
+.due-all { position: relative; padding: 0 16px; }
+.swipe-row + .due-all::before { content: ""; position: absolute; left: 16px; right: 0; top: 0; border-top: .5px solid var(--line); pointer-events: none; }
+.due-row { min-height: 54px; padding: 8px 16px; display: flex; flex-direction: column; justify-content: center; gap: 2px; color: var(--ink); }
+.due-row:active { opacity: .6; }
+.due-title {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+/* «Машины у компании»: more than 60 days held in red (and in words). */
+.home-days-long { color: var(--danger); font-weight: 600; }
+
+/* A head with a folded line («Машины у компании» beside «≈ 1 751 520 сом» at 360 px): the title
+   wraps by words inside its column instead of running under the total. */
+.home-block-titles { max-width: 100%; }
+.home-block-titles > .home-block-title { max-width: 100%; white-space: normal; }

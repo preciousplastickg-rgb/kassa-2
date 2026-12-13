@@ -6,20 +6,28 @@
 // party card, «Заём» the loan card; «Погашено», «Основной долг», «в т. ч. проценты», «Отдать
 // до» and the debts a pay settled («Бетон от 05.11 — 50 000 сом», the FIFO of the store
 // view); «Удалить» and «Вернуть» warn of a minus they make (record-actions.js).
+// Stage 6 (plan §5.5, SPEC §6.3 «Этап 6»): «Повторять каждый месяц» (the template sheet,
+// then ledger.addTemplate — the record becomes the payment of its month when that month is
+// in the template's months, recurring.repeatStart; «Отменить»), the
+// fact «Регулярный: Аренда офиса · за январь 2027» (opens the template card), «Машина» and a
+// car wallet open the car card; car records have «Изменить» / «Повторить» (describe.js).
 import {
-  loanHref, openItemTitle, partyHref, pathOf, walletHref,
+  carHref, loanHref, openItemTitle, partyHref, pathOf, templateHref, walletHref,
 } from '../card-links.js';
 import { onRecordsChanged } from '../changes.js';
 import { db } from '../db.js';
 import {
-  amountText, canEditInForm, formatStamp, historyText, kindLabel, partyLabel, termsText,
+  amountText, canEditInForm, formatStamp, historyText, kindLabel, monthLabel, partyLabel, templateTitle, termsText,
 } from '../describe.js';
-import { restoreRecord, undoUpdate, updateOpening } from '../ledger.js';
+import {
+  addTemplate, checkTemplate, restoreRecord, templateDraftOf, undoAddTemplate, undoUpdate, updateOpening,
+} from '../ledger.js';
 import {
   amountToTyping, currencyInfo, formatDate, formatMoney, formatRate, parseAmount, parseRate, rateOn, todayIso,
 } from '../money.js';
 import { goBack, navigate } from '../nav.js';
 import { deleteChecked, restoreChecked, warningToast } from '../record-actions.js';
+import { repeatStart } from '../recurring.js';
 import { signLabels } from '../start-draft.js';
 import { getRefs, getView } from '../store.js';
 import { openDateSheet } from '../ui/date-sheet.js';
@@ -27,9 +35,11 @@ import { el } from '../ui/dom.js';
 import { formHead } from '../ui/form.js';
 import { openNameSheet } from '../ui/name-sheet.js';
 import { openNumberSheet } from '../ui/number-sheet.js';
+import { openTemplateSheet } from '../ui/template-sheet.js';
 import { toast } from '../ui/toast.js';
 import { notFoundScreen, showError } from './dir-list.js';
 import { tabRoot } from './journal.js';
+import { draftSummary, templateAmountText } from './templates.js';
 
 const TABS = new Set(['home', 'journal', 'objects', 'reports', 'more']);
 // Fields of a record that point at directory rows, for the names of merged-away rows.
@@ -234,7 +244,7 @@ export function renderRecord({ view, params, isCurrent }) {
   function recordFacts(record, refs, parts = []) {
     const facts = [fact('date', 'Дата', formatDate(record.date))];
     const wallet = (walletId) => refs.walletById.get(walletId)?.name ?? '—';
-    // A wallet opens its card (a car its records), as on Главная «Деньги» (plan §5.4, D1).
+    // A wallet opens its card (a car the car card, stage 6), as on Главная «Деньги» (plan §5.4, D1).
     const walletFact = (field, label, walletId) => (refs.walletById.has(walletId)
       ? fact(field, label, wallet(walletId), {
         testid: `record-${field}`, onClick: () => navigate(pathOf(walletHref(refs.walletById.get(walletId), tab))),
@@ -264,7 +274,11 @@ export function renderRecord({ view, params, isCurrent }) {
       }));
     }
     const car = record.car_id ? refs.walletById.get(record.car_id) : null;
-    if (car) facts.push(fact('car', 'Машина', car.name));
+    if (car) {
+      facts.push(fact('car', 'Машина', car.name, {
+        testid: 'record-car', onClick: () => navigate(pathOf(carHref(car.id, tab))),
+      }));
+    }
     const category = record.category_id ? refs.categoryById.get(record.category_id) : null;
     if (category) facts.push(fact('category', 'Категория', category.name));
     const purpose = record.purpose_id ? refs.purposeById.get(record.purpose_id) : null;
@@ -273,7 +287,58 @@ export function renderRecord({ view, params, isCurrent }) {
     if (tags.length) facts.push(fact('tags', 'Метки', tags.join(', ')));
     if (record.qty !== null && record.qty !== undefined) facts.push(fact('qty', 'Кол-во', qtyText(record.qty, purpose?.unit ?? null)));
     if (record.note) facts.push(fact('note', 'Заметка', record.note));
+    if (record.template_id) facts.push(templateFact(record, refs));
     return facts;
+  }
+
+  // «Регулярный: Аренда офиса · за январь 2027» of a payment; a deleted template is named,
+  // not opened (its card says «Не найдено»).
+  function templateFact(record, refs) {
+    const template = refs.templateById?.get(record.template_id) ?? null;
+    const month = monthLabel(record.period);
+    const name = template?.title || 'Регулярный';
+    const text = [template?.deleted_at ? `${name} (удалён)` : name, month && `за ${month}`].filter(Boolean).join(' · ');
+    if (!template || template.deleted_at) return fact('template', 'Регулярный', template ? text : `удалён${month ? ` · за ${month}` : ''}`);
+    return fact('template', 'Регулярный', text, {
+      testid: 'record-template', onClick: () => navigate(pathOf(templateHref(template.id, tab))),
+    });
+  }
+
+  // «Повторять каждый месяц» (SPEC §6.3 «Этап 6»): a live record without a template whose
+  // draft a template may take — расход, приход, перевод, «Выдать», no debt, not a car's.
+  function canRepeatMonthly(record, refs) {
+    if (record.deleted_at || record.template_id || record.debt) return false;
+    const draft = templateDraftOf(record);
+    return checkTemplate({ draft }, { refs, partial: true, stored: { amount_fixed: true } }).ok;
+  }
+
+  // The sheet opens in the tap (its «Название» is prefilled, not focused); «Сохранить» →
+  // addTemplate with the record linked as the payment of its own month when that month is
+  // in the template's months (repeatStart).
+  async function repeatMonthly(record, refs) {
+    const draft = templateDraftOf(record);
+    const today = todayIso();
+    const fields = await openTemplateSheet({
+      title: templateTitle(record, refs),
+      day: Number(record.date.slice(8, 10)),
+      amountFixed: true,
+      startMonth: repeatStart(record.date, today),
+      summary: draftSummary(draft, refs, { amount: templateAmountText({ draft, amount_fixed: true }) }),
+      today,
+    });
+    if (!fields) return;
+    const month = record.date.slice(0, 7);
+    const inRange = fields.start_month <= month && (!fields.end_month || month <= fields.end_month);
+    let result;
+    try {
+      result = await addTemplate({ ...fields, draft }, { linkRecordId: inRange ? record.id : null });
+    } catch (error) {
+      showError(error);
+      return;
+    }
+    toast(`Регулярный «${result.template.title}» создан`, {
+      actionLabel: 'Отменить', onAction: () => undoAddTemplate(result).catch(showError),
+    });
   }
 
   // Stage-5 facts of a debt record: «Погашено» (another currency), «Заём», «Основной долг»,
@@ -335,6 +400,9 @@ export function renderRecord({ view, params, isCurrent }) {
       if (!opening && canEditInForm(record, refs)) {
         actions.push(action('record-edit', 'Изменить', () => navigate(`/new?id=${record.id}`)));
         actions.push(action('record-repeat', 'Повторить', () => navigate(`/new?repeat=${record.id}`)));
+      }
+      if (!opening && canRepeatMonthly(record, refs)) {
+        actions.push(action('record-repeat-monthly', 'Повторять каждый месяц', () => repeatMonthly(record, refs).catch(showError)));
       }
       actions.push(action('record-delete', 'Удалить', async () => {
         let warnings;

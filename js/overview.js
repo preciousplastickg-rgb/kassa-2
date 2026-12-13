@@ -7,6 +7,7 @@
 // it per (generation, today, loans stamp). The rows, their order, ≈ сом and the totals are
 // assembled on every call (hundreds of rows): a new rate, a renamed party or changed loan
 // terms show without a record change.
+import { carStates } from './cars.js';
 import { allocatePayments, splitKey, supplierState } from './debts.js';
 import { loanState, loanStates } from './loans.js';
 import { CURRENCIES, latestRate, toKgs, todayIso } from './money.js';
@@ -68,12 +69,17 @@ export function debtBase(view, { today = todayIso() } = {}) {
 
 // Rows of «Мы должны» and «Нам должны» from states (used by debtOverview on today and by
 // report-views.debtsView on a period end). suppliers: Map of SupplierState; loans: iterable
-// of LoanState; boss / people: [{ wallet_id, currency, balance }]; rateDate: ≈ сом by the
-// rate on it; today: overdue of a loan («Отдать до» before it).
+// of LoanState; boss / people: [{ wallet_id, currency, balance }]; cars (stage 6): an ARRAY of
+// cars.js CarState — a `transferred` car with balance > 0 is a contractor row; rateDate: ≈ сом by
+// the rate on it; today: overdue of a loan («Отдать до» before it).
 // → { weOwe: Row[], owedToUs: Row[], weOweTotal: { kgs, missing }, owedToUsTotal: { kgs, missing } }
-// Row = { type, key, currency, amount, kgs, action, party_id?, loan_id?, wallet_id?,
-//         overdue?, due_date?, oldest?, principal?, interest_due?, interest_over? }
-export function debtRows({ suppliers, loans, boss = [], people = [], refs, rateDate, today = rateDate }) {
+// Row = { type, key, currency, amount, kgs, action, party_id?, loan_id?, wallet_id?, car_id?,
+//         overdue?, due_date?, oldest?, principal?, interest_due?, interest_over?, since? }
+// owedToUs: contractors for cars first (SPEC §6.1 block 4, plan Q4), then advances, loan
+// overpayments, «Шеф должен». A car row: { type: 'car', key: 'car:<car_id>', car_id, party_id
+// (the contractor), currency, amount (the car's balance), kgs, action: 'car-work', since (the
+// first transfer's date) }, by since, then the contractor's name, then the car's name.
+export function debtRows({ suppliers, loans, boss = [], people = [], cars = [], refs, rateDate, today = rateDate }) {
   const partyName = (id) => refs.partyById.get(id)?.name ?? null;
   const loanOf = (state) => refs.loanById.get(state.loan_id) ?? null;
 
@@ -160,20 +166,34 @@ export function debtRows({ suppliers, loans, boss = [], people = [], refs, rateD
   }));
   personRows.sort(walletOrder);
 
+  const carRows = [];
+  for (const state of cars instanceof Map ? cars.values() : cars ?? []) {
+    if (state?.status !== 'transferred' || !(state.balance > 0)) continue;
+    carRows.push({
+      type: 'car', key: `car:${state.car_id}`, car_id: state.car_id, party_id: state.contractor_id, currency: state.currency,
+      amount: state.balance, kgs: kgsOf(refs, state.balance, state.currency, rateDate), action: 'car-work', since: state.transfer_date,
+    });
+  }
+  const carName = (row) => refs.walletById.get(row.car_id)?.name ?? null;
+  carRows.sort((a, b) => byDate(a.since, b.since) || byText(partyName(a.party_id), partyName(b.party_id))
+    || byText(carName(a), carName(b)) || byText(a.car_id, b.car_id));
+
   const weOwe = [...supplierRows, ...loanRows, ...bossOwe, ...personRows];
-  const owedToUs = [...advanceRows, ...overRows, ...bossOwed];
+  const owedToUs = [...carRows, ...advanceRows, ...overRows, ...bossOwed];
   return { weOwe, owedToUs, weOweTotal: totalOf(weOwe), owedToUsTotal: totalOf(owedToUs) };
 }
 
 // SPEC §6.1 blocks «Мы должны» / «Нам должны» (plan §4.4) on `today`. base: debtBase of
-// the same view and today (js/store.js passes its memo; computed when null).
+// the same view and today (js/store.js passes its memo; computed when null). The contractor
+// rows come from view.cars (js/store.js getView cars: true; carStates computed when absent).
 // → { suppliers: Map 'party|cur' → SupplierState, loans: Map loan_id → LoanState,
 //     weOwe, owedToUs, weOweTotal: { kgs, missing }, owedToUsTotal: { kgs, missing } }
 export function debtOverview(view, { today = todayIso(), base = null } = {}) {
   const core = base ?? debtBase(view, { today });
   const { boss, people } = personBalances(view.balances, view.refs);
+  const cars = view.cars ?? carStates(view.live, view.refs, today);
   const rows = debtRows({
-    suppliers: core.suppliers, loans: core.loans.values(), boss, people, refs: view.refs, rateDate: today, today,
+    suppliers: core.suppliers, loans: core.loans.values(), boss, people, cars: [...cars.values()], refs: view.refs, rateDate: today, today,
   });
   return { suppliers: core.suppliers, loans: core.loans, ...rows };
 }

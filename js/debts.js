@@ -652,15 +652,17 @@ export function loanPrincipalAt(records, loanId, date, { excludeId = null } = {}
 }
 
 // The keys of minusAfterChange a record touches: wallet × currency of both sides (money
-// wallets → 'wallet', people without «Шеф» → 'person'; «Шеф», cars and unknown wallets
-// none), the supplier pair, the loan. fn(key, meta, entry) per key.
+// wallets → 'wallet', people without «Шеф» → 'person', cars → 'car' (stage 6, per wallet ×
+// currency as minuses() walks them: an imported car with two currencies never adds them up);
+// «Шеф» and unknown wallets none), the supplier pair, the loan. fn(key, meta, entry) per key.
 function eachMinusKey(record, refs, openings, fn) {
   const opening = isOpening(openings, record);
   eachEffect(record, (wallet_id, currency, delta) => {
     const wallet = refs?.walletById?.get(wallet_id);
-    const kind = wallet?.kind === 'money' ? 'wallet' : wallet?.kind === 'person' && !wallet.boss ? 'person' : null;
+    const kind = wallet?.kind === 'money' ? 'wallet' : wallet?.kind === 'person' && !wallet.boss ? 'person'
+      : wallet?.kind === 'car' ? 'car' : null;
     if (!kind) return;
-    fn(`w|${keyOf(wallet_id, currency)}`, { kind, wallet_id, currency }, {
+    fn(`${kind === 'car' ? 'c' : 'w'}|${keyOf(wallet_id, currency)}`, { kind, wallet_id, currency }, {
       date: record.date, number: record.number ?? 0, rank: opening ? 0 : 1, delta, id: record.id, opening,
     });
   });
@@ -721,7 +723,7 @@ function worseFrom(beforeDays, afterDays, since) {
 // worse day d ≥ date: after(d) < 0 and after(d) < before(d). from = the first worse day,
 // min = the lowest after(d) from it on, before_min = the lowest before(d) from it on (0 when
 // none is below zero), end = the value after the last entry. minuses() is not changed.
-// → [{ kind: 'wallet' | 'person' | 'supplier' | 'loan', wallet_id?, party_id?, loan_id?, currency,
+// → [{ kind: 'wallet' | 'person' | 'car' | 'supplier' | 'loan', wallet_id?, party_id?, loan_id?, currency,
 //      from, min, before_min, end }]
 export function minusAfterChange(records, refs, { removeId = null, add = null } = {}) {
   const openings = openingSet(records, refs?.categories ? openingCategoryIds(refs) : null);

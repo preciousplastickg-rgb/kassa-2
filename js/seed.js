@@ -17,6 +17,16 @@
 // field rules of ledger.checkRecord (§3.1): pay / refund / repay without category,
 // settle and settle_currency, interest_kgs by money.js. The seed bypasses ledger.js,
 // so the stage-5 tests check every seeded record with checkRecord.
+//
+// Stage 6 (stage-6 plan §7.2): a car of every status — «Пример-Седан» handed to a
+// contractor who still owes for it, «Пример-Универсал» held a few days, «Пример-Кроссовер»
+// held longer than 60 days, «Пример-Хэтчбек» sold for soms below its valuation (with a
+// «Возмещение разницы»), «Пример-Пикап» handed over and closed by money back — and a
+// template in every «К оплате» state: paid, a month skipped, overdue (approximate),
+// due within 7 days, and a «Выдать» skipped this month. Car records follow the ledger's
+// rules (§3.1–§3.2): rate = the receipt rate, a move out of a car is priced by
+// carMoveKgs, a receipt has car_id = the car and no «за что»; the card follows its receipt.
+import { carMoveKgs } from './car-math.js';
 import { defaultDirectories, defaultSettings, newId, replaceAllData } from './db.js';
 import { normalizeName, normalizeParty } from './dict.js';
 import { RATE_ONE, addDays, computeAmountKgs, formatMoney, interestKgs, monthOf, rateFromAmounts, todayIso } from './money.js';
@@ -204,6 +214,16 @@ export function buildDemo({ today = todayIso() } = {}) {
     position: dirs.wallets.length + 1, archived: false, note: '', car: null,
   });
   dirs.wallets.push(wallet.supplier);
+  // Stage 6: three more cars, after the second person so every earlier position stays.
+  const crossover = addCar('crossover', 5, {
+    title: 'Пример-Кроссовер, 2018', plate: '01KG 789 TST', buyer: 'buyer', objectKey: 'north', apartment: '3', location: 'У шефа', price: 12000,
+  });
+  const hatchback = addCar('hatchback', 20, {
+    title: 'Пример-Хэтчбек, 2016', plate: '01KG 246 TST', buyer: 'buyer2', objectKey: 'south', apartment: '27', location: '', price: 8000,
+  });
+  const pickup = addCar('pickup', 25, {
+    title: 'Пример-Пикап, 2015', plate: '01KG 135 TST', buyer: 'customer', objectKey: 'north', apartment: '31', location: '', price: 6000,
+  });
 
   // Loans: each with its own terms (SPEC §7.5).
   const loan = {};
@@ -411,10 +431,13 @@ export function buildDemo({ today = todayIso() } = {}) {
   });
 
   // Barter (SPEC §7.8): a car received, handed to a contractor, works set off, part
-  // returned in money; fuel for it; a second car still held.
+  // returned in money; fuel for it; a second car still held. A receipt («Получили») is
+  // an income «Машина по бартеру» on the car with car_id = the car and no «за что»;
+  // car_field categories take the car's object (ledger.checkRecord).
+  const carObject = (car) => dirs.objects.find((row) => row.id === car.car.object_id);
   const carIn = (offset, car, partyKey, price) => income(offset, {
     wallet: car, currency: 'USD', amount: minor(price), category: cat.in.car_income, party: party[partyKey],
-    object: dirs.objects.find((row) => row.id === car.car.object_id), car, note: `За квартиру ${car.car.apartment}`,
+    object: carObject(car), car, note: `За квартиру ${car.car.apartment}`,
   });
   carIn(30, wallet.sedan, 'buyer', sedan.price);
   out(45, {
@@ -431,10 +454,52 @@ export function buildDemo({ today = todayIso() } = {}) {
   });
   carIn(78, wallet.wagon, 'buyer2', wagon.price);
 
-  // Recurring payments: rent every month, internet with one month skipped.
+  // Stage 6: «Пример-Кроссовер» held since the first week (longer than 60 days: red on
+  // Главная); «Пример-Хэтчбек» sold for soms below its valuation — the barter difference
+  // at its receipt rate goes to its object, a «Возмещение разницы» with the car too;
+  // «Пример-Пикап» handed to «ИП Пример-Монтаж», the rest returned in money → closed.
+  carIn(5, wallet.crossover, 'buyer', crossover.price);
+  carIn(20, wallet.hatchback, 'buyer2', hatchback.price);
+  move(60, wallet.hatchback, cash, 'USD', minor(hatchback.price), 'KGS', minor(680000), 'Продано');
+  out(62, {
+    wallet: cash, amount: minor(5000), category: cat.out.car_barter, purpose: purpose(cat.out.car_barter, 'Возмещение разницы'),
+    object: carObject(wallet.hatchback), car: wallet.hatchback,
+  });
+  carIn(25, wallet.pickup, 'customer', pickup.price);
+  out(40, {
+    wallet: wallet.pickup, currency: 'USD', amount: minor(4000), category: services, purpose: purpose(services, 'Строительные работы'),
+    party: party.montage, object: carObject(wallet.pickup), note: 'Передана за работы',
+  });
+  move(70, wallet.pickup, cash, 'USD', minor(2000), 'USD', minor(2000), 'Вернули деньгами');
+
+  // Recurring payments: rent every month, internet with one month skipped. A draft has
+  // the shape ledger.templateDraftOf gives a record (stage-6 plan §3.3), key order too:
+  // «Как в последней оплате» compares the two as JSON.
+  const templateDraft = ({ kind = 'out', from, to = null, amount, category = null, purposeRow = null, partyRow = null }) => ({
+    kind,
+    wallet_id: from.id,
+    to_wallet_id: to?.id ?? null,
+    currency: 'KGS',
+    to_currency: to ? 'KGS' : null,
+    amount,
+    category_id: category?.id ?? null,
+    purpose_id: purposeRow?.id ?? null,
+    party_id: partyRow?.id ?? null,
+    object_id: null,
+    car_id: null,
+    tag_ids: [],
+    note: '',
+  });
+  const templates = [];
+  const addTemplate = ({ title, day: dueDay, draft, amount_fixed: fixed, start_month: startMonth, skipped = [] }, at = dirAt) => {
+    const template = stamp({
+      title, day: dueDay, draft, amount_fixed: fixed, start_month: startMonth, end_month: null, active: true, skipped, deleted_at: null,
+    }, at);
+    templates.push(template);
+    return template;
+  };
   const rentTemplate = { title: 'Аренда офиса', day: 5, from: mbank, amount: minor(60000), purposeName: 'Аренда', partyKey: 'landlord' };
   const internetTemplate = { title: 'Интернет', day: 28, from: optima, amount: minor(2500), purposeName: 'Интернет и связь', partyKey: 'telecom' };
-  const templates = [];
   for (const spec of [rentTemplate, internetTemplate]) {
     const months = [];
     for (let month = monthOf(start); month <= monthOf(today); month = nextMonth(month)) {
@@ -442,14 +507,12 @@ export function buildDemo({ today = todayIso() } = {}) {
       if (due >= start && due <= today) months.push({ month, due });
     }
     const skipped = spec === internetTemplate && months.length > 2 ? [{ period: months[1].month, reason: 'Оплачено вперёд' }] : [];
-    const draft = {
-      kind: 'out', wallet_id: spec.from.id, currency: 'KGS', amount: spec.amount, category_id: cat.out.office.id,
-      purpose_id: purpose(cat.out.office, spec.purposeName).id, party_id: party[spec.partyKey].id, object_id: null, tag_ids: [], note: '',
-    };
-    const template = stamp({
-      title: spec.title, day: spec.day, draft, amount_fixed: true, start_month: months[0]?.month ?? monthOf(today), end_month: null, active: true, skipped,
+    const draft = templateDraft({
+      from: spec.from, amount: spec.amount, category: cat.out.office, purposeRow: purpose(cat.out.office, spec.purposeName), partyRow: party[spec.partyKey],
     });
-    templates.push(template);
+    const template = addTemplate({
+      title: spec.title, day: spec.day, draft, amount_fixed: true, start_month: months[0]?.month ?? monthOf(today), skipped,
+    });
     for (const { month, due } of months) {
       if (skipped.some((item) => item.period === month)) continue;
       add(due, {
@@ -458,6 +521,26 @@ export function buildDemo({ today = todayIso() } = {}) {
       });
     }
   }
+  // Stage 6: «К оплате» on every seed date — one overdue by 5 days (approximate: the form
+  // asks for the amount), one due in 3 days, and a «Выдать» skipped this month with a
+  // reason (its card shows it). Each starts in the month of its first due date, so an
+  // earlier month never comes up overdue whatever the day of today. Unpaid: no records.
+  const templatesAt = morning(day(SPAN - 7));
+  const overdueOn = addDays(today, -5);
+  addTemplate({
+    title: 'Электричество офиса', day: Number(overdueOn.slice(8)), amount_fixed: false, start_month: monthOf(overdueOn),
+    draft: templateDraft({ from: optima, amount: minor(4000), category: cat.out.office, purposeRow: purpose(cat.out.office, 'Коммунальные') }),
+  }, templatesAt);
+  const soonOn = addDays(today, 3);
+  addTemplate({
+    title: 'Уборка офиса', day: Number(soonOn.slice(8)), amount_fixed: true, start_month: monthOf(soonOn),
+    draft: templateDraft({ from: cash, amount: minor(8000), category: cat.out.office, purposeRow: purpose(cat.out.office, 'Уборка'), partyRow: party.market }),
+  }, templatesAt);
+  addTemplate({
+    title: 'Зарплата прораба', day: 1, amount_fixed: true, start_month: monthOf(today),
+    draft: templateDraft({ kind: 'move', from: cash, to: wallet.foreman, amount: minor(50000) }),
+    skipped: [{ period: monthOf(today), reason: 'в отпуске' }],
+  }, templatesAt);
 
   // Everyday expenses; every eleventh is entered from paper a few days later.
   for (let index = 0; index < ROUTINE_COUNT; index += 1) {
@@ -505,8 +588,9 @@ export function buildDemo({ today = todayIso() } = {}) {
     }
   }
 
-  // A car keeps the rate of its receipt date.
-  for (const car of [wallet.sedan, wallet.wagon]) car.car.receipt_rate = rateOn(car.currency, car.car.received_date);
+  // A car keeps the rate of its receipt date: its receipt is priced on that date like any
+  // income, and the card follows the receipt (stage-6 plan §3.2).
+  for (const car of dirs.wallets.filter(isCar)) car.car.receipt_rate = rateOn(car.currency, car.car.received_date);
 
   // rate, amount_kgs, to_rate, interest_kgs: all through money.js (invariant 2).
   const price = (spec) => {
@@ -518,6 +602,16 @@ export function buildDemo({ today = todayIso() } = {}) {
     else if (currency === 'KGS') rate = RATE_ONE;
     else if (toCurrency === 'KGS') rate = rateFromAmounts(toAmount, amount);
     else rate = rateOn(currency, date);
+    if (isCar(spec.wallet) && spec.kind === 'move') {
+      // Out of a car (stage-6 plan §3.1): «Получено» in soms, at the receipt rate in the
+      // car's currency, else at the rate of its date — not toKgs(amount, rate), which is
+      // wrong when «Получено» differs from the amount.
+      let toRate = RATE_ONE;
+      if (toCurrency === currency) toRate = rate;
+      else if (toCurrency !== 'KGS') toRate = rateOn(toCurrency, date);
+      const record = { currency, amount, date, rate, to_currency: toCurrency, to_amount: toAmount, to_rate: toRate, import_ref: null };
+      return { rate, amountKgs: carMoveKgs(record, spec.wallet.car, { rates }).received_kgs, toRate };
+    }
     const amountKgs = computeAmountKgs({ currency, amount, rate, toCurrency, toAmount });
     let toRate = null;
     if (toCurrency === 'KGS') toRate = RATE_ONE;

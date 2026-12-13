@@ -1,0 +1,71 @@
+/* Stage 6 (SPEC §6.4 «Карточка машины», §6.5 «Этап 6»; plan §5.4–§5.5): the car card, «Регулярные»
+   and the template card. They use the stage-5 card parts (css/debts.css); the «Пропустить» swipe
+   colour and its front-row rules are in css/home.css. Tokens of css/app.css only, light and dark;
+   every control at least 44 px; long names wrap, amounts never cut. */
+
+/* The car card: the full title and the status line under the name; long contractor names wrap. */
+.car-sub[hidden] { display: none; }
+.car-status { overflow-wrap: anywhere; }
+.car-status[hidden] { display: none; }
+.car-long { color: var(--danger); font-weight: 600; }
+
+/* «Регулярные»: the state line under a row; overdue in red and in words. */
+.tpl-row .row-main { flex: 1 1 auto; }
+.tpl-state { font-variant-numeric: tabular-nums; }
+.tpl-overdue, .tpl-row .tpl-overdue { color: var(--danger); font-weight: 600; }
+.tpl-head-state:empty { display: none; }
+
+/* The template card: «Сумма точная | Сумма примерная» inside the facts card. */
+.tpl-fixed-item { padding: 8px 0; }
+.tpl-fixed .segment { min-height: var(--tap); padding: 0 6px; line-height: 1.2; }
+
+/* The months: swipe rows edge to edge, each with its own 16 px; a line between them like the
+   journal's rows (css/journal.css draws it between two swipe rows, here between any two). */
+.card > .tm-list, .tm-earlier > .tm-list { padding-left: 0; padding-right: 0; }
+/* The rows paint their own surface (the swipe needs it): the list clips them to its corners. */
+.card > .tm-list { clip-path: inset(0 round var(--radius)); }
+.tm-earlier > .tm-list { background: var(--surface); border-radius: var(--radius); margin-top: 4px; clip-path: inset(0 round var(--radius)); }
+.tm-item { position: relative; background: var(--surface); }
+.tm-list > .tm-item + .tm-item::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 0;
+  top: 0;
+  z-index: 2;
+  border-top: .5px solid var(--line);
+  pointer-events: none;
+}
+.tm-row { display: flex; align-items: center; gap: 10px; min-height: 54px; padding: 0 16px; }
+.tm-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 54px;
+  padding: 8px 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  text-align: left;
+  color: var(--ink);
+}
+.tm-main:active { opacity: .6; }
+.tm-title { font-weight: 500; overflow-wrap: anywhere; }
+.tm-sub { font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.tm-sub.tm-overdue { color: var(--danger); font-weight: 600; }
+.tm-sub.tm-hint { color: var(--accent-text); }
+.tm-action { flex: none; min-width: var(--tap); justify-content: center; color: var(--accent-text); }
+.tm-action:active { opacity: .6; }
+/* A paid month opens its record: the chevron of the other rows that open a screen. */
+.chevron-link { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
+.tm-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.chevron-link::after {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-top: 2px solid var(--ink-3);
+  border-right: 2px solid var(--ink-3);
+  transform: rotate(45deg);
+}

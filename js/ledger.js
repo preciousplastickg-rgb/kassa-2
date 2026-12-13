@@ -3,16 +3,19 @@
 // (invariant 5). Called inside an outer rw transaction whose scope covers the tables,
 // Dexie runs these in the outer one, so startApp, addWallet and saveDraft stay atomic.
 // Once the OUTERMOST transaction has committed, the writer tells js/changes.js which
-// records changed (the store and the screens re-read them).
+// records changed (the store and the screens re-read them). Stage 6: records of cars
+// (their receipt keeps the car card and the rate of the car's other records, §3.2 of the
+// stage-6 plan) and the writes of templates (regular payments, §3.3).
 import { Dexie, db, getSettings, insertRow, nowIso, updateRow, writeAudit } from './db.js';
+import { carMoveKgs, carReceiptOf, isCarReceipt } from './car-math.js';
 import { recordsChanged } from './changes.js';
 import { balanceAt as balanceOnDate } from './debts.js';
-import { canEditInForm, partyLabel } from './describe.js';
+import { canEditInForm, monthLabel, partyLabel } from './describe.js';
 import { makeRefs } from './refs.js';
 import { cleanName, findSimilar, LIMITS } from './names.js';
 import { SETTING_RULES, isIsoDate } from './settings-rules.js';
 import {
-  CURRENCIES, RATE_ONE, computeAmountKgs, computeRates, currencyInfo, formatDate, formatMoney, formatRate, interestKgs, rateOn, todayIso,
+  CURRENCIES, RATE_ONE, computeAmountKgs, computeRates, currencyInfo, formatDate, formatMoney, formatRate, interestKgs, rateOn, toKgs, todayIso,
 } from './money.js';
 
 // Errors meant for the user: `message` is the Russian text to show.
@@ -26,10 +29,12 @@ export class LedgerError extends Error {
   }
 }
 
-// Scope of every record write: the record, its rate, the rows it points at and the log.
-export const RECORD_TABLES = ['records', 'rates', 'wallets', 'categories', 'parties', 'objects', 'purposes', 'tags', 'loans', 'audit_log'];
-// Scope of a merge of directory rows (dict.mergeEntry → reassignRefs): templates point at rows too.
-export const MERGE_TABLES = [...RECORD_TABLES, 'templates'];
+// Scope of every record write: the record, its rate, the rows it points at (a car card the
+// record's receipt keeps, the template a payment belongs to) and the log.
+export const RECORD_TABLES = ['records', 'rates', 'wallets', 'categories', 'parties', 'objects', 'purposes', 'tags', 'loans', 'templates', 'audit_log'];
+// Scope of a merge of directory rows (dict.mergeEntry → reassignRefs): templates point at
+// rows too (a table named twice is not allowed in a Dexie scope).
+export const MERGE_TABLES = [...new Set([...RECORD_TABLES, 'templates'])];
 // Writers that refuse to act on replaced data (checkStarted reads settings).
 export const STARTED_TABLES = [...RECORD_TABLES, 'settings'];
 
@@ -68,8 +73,10 @@ export function toLedgerError(error) {
 
 // One writer: its transaction, errors in words (mapped after the transaction rejected, so
 // a failed write always rolls back as a whole), then — only for the outermost
-// transaction, after it committed — the changed record ids for js/changes.js.
-async function write(tables, body, changedIds = () => []) {
+// transaction, after it committed — the changed record ids for js/changes.js. always
+// (true or a test of the result): an empty list is announced too (a template write
+// changes no record, yet «К оплате» and the lists re-render; the store marks nothing dirty).
+async function write(tables, body, changedIds = () => [], { always = false } = {}) {
   let result;
   try {
     result = await db.transaction('rw', tables, body);
@@ -77,8 +84,8 @@ async function write(tables, body, changedIds = () => []) {
     throw toLedgerError(error);
   }
   if (!Dexie.currentTransaction) {
-    const ids = changedIds(result);
-    if (ids?.length) recordsChanged(ids);
+    const ids = changedIds(result) ?? [];
+    if (ids.length || (typeof always === 'function' ? always(result) : always)) recordsChanged(ids);
   }
   return result;
 }
@@ -159,7 +166,10 @@ export async function insertRecord(fields, { today = todayIso() } = {}) {
 
     const wallet = record.wallet_id ? await db.wallets.get(record.wallet_id) : null;
     if (!wallet) throw new LedgerError('Выберите кошелёк', { code: 'not-found', field: 'wallet' });
-    if (wallet.kind === 'car') throw new LedgerError('Записи машин появятся на этапе 6', { code: 'invalid', field: 'wallet' });
+    // A car takes only its «Корректировка» here (addAdjustments); openings never.
+    if (wallet.kind === 'car' && category.code !== 'adjustment') {
+      throw new LedgerError('Записи машины — через карточку машины', { code: 'invalid', field: 'wallet' });
+    }
 
     let rate = RATE_ONE;
     if (record.currency !== 'KGS') {
@@ -251,9 +261,10 @@ export async function checkStarted() {
 // Checks of a record (SPEC §7.2, stage-3 plan 4.2) -----------------------------------
 
 const SERVICE_OUT = new Set(['opening', 'adjustment', 'loan_interest']);
-// «Заём» is set by a borrow only (stage 5); «Машина по бартеру» only comes from
-// «Получили машину» (stage 6).
-const SERVICE_IN = new Set(['opening', 'adjustment', 'car_income', 'loan']);
+// «Заём» is set by a borrow only (stage 5). «Машина по бартеру» (car_income) is not here
+// since stage 6: it is the category of «Получили машину», allowed on a car wallet only
+// (checkRecord); the form never offers it as a chip (dict.js FORM_SERVICE_CATEGORIES).
+const SERVICE_IN = new Set(['opening', 'adjustment', 'loan']);
 const KINDS = new Set(['in', 'out', 'move']);
 // kind · debt pairs a record can have (SPEC §4.2): plain, «В долг», «Оплата долга»,
 // «Возврат займа» (out); plain, «Возврат аванса», «Заём» (in); a move has no debt.
@@ -270,7 +281,22 @@ const MESSAGES = {
   undoStale: 'Запись уже изменена — отменять нечего',
   loanDeleted: 'Заём удалён',
   loanUsed: 'У займа есть записи — удалить нельзя',
+  // Stage 6: cars (plan §3.1) and templates (§3.3).
+  carDebt: 'С машиной — только «Получили», «Передать», «Зачесть работы», «Вернули деньгами» и «Продано»',
+  carIn: 'Машина принимает только «Получили машину»',
+  carGive: 'Выберите, кому передали',
+  receiptPurpose: 'У «Получили машину» нет «за что»',
+  templateMonth: 'Неверный месяц регулярного',
+  templateDeleted: 'Регулярный платёж удалён',
 };
+
+// Text of the refusal of a car record in another currency (SPEC §7.2 «Машины при записи»).
+export function carCurrencyText(carName, currency) {
+  return `Записи «${carName}» — в ${currency}: сначала измените их`;
+}
+
+// A month 'YYYY-MM' (template periods, start and end months).
+export const isMonth = (value) => typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(value);
 
 const hasName = (entry) => Boolean(cleanName(entry?.name));
 
@@ -297,19 +323,31 @@ function exchangeRateFields(record) {
 }
 
 // Pure (no DB). The checks of SPEC §7.2 for a draft, the same in the form (live) and in
-// saveRecord / updateRecord. ctx: { today, refs, balanceAt?, debtAt?, excludeId? };
-// balanceAt (walletId, currency, date, { excludeId }) → integer | null, the balance at the
-// END of the date; debtAt (kind, id, currency, date, { excludeId }) → integer | null, the
-// pair debt ('supplier', party_id, settle_currency) or the loan principal ('loan',
-// loan_id, currency ignored) at the END of the date (stage-5 plan §3.1). Without them no
-// minus / advance / overpay warnings (tests, import). Names still pending in
-// draft.new_names count as chosen (saveDraft creates them before the record).
+// saveRecord / updateRecord. ctx: { today, refs, balanceAt?, debtAt?, excludeId?, before?,
+// carRecords?, templatePaid? }; balanceAt (walletId, currency, date, { excludeId }) →
+// integer | null, the balance at the END of the date; debtAt (kind, id, currency, date,
+// { excludeId }) → integer | null, the pair debt ('supplier', party_id, settle_currency)
+// or the loan principal ('loan', loan_id, currency ignored) at the END of the date
+// (stage-5 plan §3.1). Without them no minus / advance / overpay warnings (tests, import).
+// before: the stored record of an edit (an imported one, import_ref, keeps the import's
+// exemptions). Stage 6 (plan §3.1): carRecords(carId) → the live records whose wallet_id
+// or to_wallet_id is the car (any order) — the second receipt, the car's currency and,
+// without balanceAt, the car's minus; templatePaid(templateId, period, { excludeId }) →
+// the number of another live record paying that month, or null. Without them those
+// checks are skipped (saveRecord / updateRecord always build them from the database).
+// Names still pending in draft.new_names count as chosen (saveDraft creates them before
+// the record).
 // → { errors, warnings, fields, loan } — fields: what to write, null while there are
 // errors; loan: the checked fields of draft.new_loan (a borrow that opens a loan; written
 // by saveRecord in the record's transaction), else null.
 export function checkRecord(draft, ctx = {}) {
-  const { today = todayIso(), refs = makeRefs(), balanceAt = null, debtAt = null } = ctx;
+  const {
+    today = todayIso(), refs = makeRefs(), balanceAt = null, debtAt = null, carRecords = null, templatePaid = null,
+  } = ctx;
   const excludeId = ctx.excludeId ?? draft?.id ?? null;
+  const before = ctx.before ?? null;
+  // An edit of a record of the 1.7.x import: drafts never carry import_ref.
+  const imported = Boolean(before?.import_ref);
   const errors = [];
   const warnings = [];
   const fail = (code, field, message) => {
@@ -364,11 +402,22 @@ export function checkRecord(draft, ctx = {}) {
   const walletOf = (id) => (id ? refs.walletById.get(id) ?? null : null);
   const walletId = credit ? null : draft.wallet_id ?? null;
   const wallet = walletOf(walletId);
+  const draftCategory = draft.category_id ? refs.categoryById.get(draft.category_id) ?? null : null;
+  // «Получили машину» (stage 6): an income «Машина по бартеру» whose wallet is the car.
+  const carIncome = kind === 'in' && !debt && draftCategory?.kind === 'in' && draftCategory.code === 'car_income';
   if (!credit) {
-    if (!walletId) fail('need-wallet', 'wallet', kind === 'move' ? 'Выберите, откуда' : 'Выберите кошелёк');
+    if (!walletId) fail('need-wallet', 'wallet', kind === 'move' ? 'Выберите, откуда' : carIncome ? 'Выберите машину' : 'Выберите кошелёк');
     else if (!wallet) fail('not-found', 'wallet', MESSAGES.notFound);
-    else if (wallet.kind === 'car') fail('car-later', 'wallet', 'Записи машин появятся на этапе 6');
   }
+  // Records ON a car wallet (stage-6 plan §3.1): no debts, no income but its receipt,
+  // nothing moved into a car — except what the import brought.
+  const carWallet = wallet?.kind === 'car' ? wallet : null;
+  if (carWallet && !imported) {
+    if (debt) fail('car-debt', 'wallet', MESSAGES.carDebt);
+    else if (kind === 'in' && !carIncome) fail('car-in', 'wallet', MESSAGES.carIn);
+  }
+  // An out or a move from a car: its rate is the car's receipt rate (SPEC §4.3).
+  const carOut = Boolean(carWallet) && !debt && (kind === 'out' || kind === 'move');
   let toWalletId = null;
   let toWallet = null;
   let toCurrency = null;
@@ -380,7 +429,7 @@ export function checkRecord(draft, ctx = {}) {
     toAmount = draft.to_amount ?? (toCurrency === currency ? amount : null);
     if (!toWalletId && !hasName(pending.person)) fail('need-to-wallet', 'to_wallet', 'Выберите, куда');
     else if (toWalletId && !toWallet) fail('not-found', 'to_wallet', MESSAGES.notFound);
-    else if (toWallet?.kind === 'car') fail('car-later', 'to_wallet', 'Записи машин появятся на этапе 6');
+    else if (toWallet?.kind === 'car' && !imported) fail('car-in', 'to_wallet', MESSAGES.carIn);
     if (!CODES.has(toCurrency)) fail('bad-currency', 'to_currency', 'Неизвестная валюта');
     if (walletId && walletId === toWalletId && toCurrency === currency) fail('same-wallet', 'to_wallet', 'Откуда и куда совпадают');
     if (!isPositiveInteger(toAmount)) fail('bad-to-amount', 'to_amount', 'Введите, сколько получено');
@@ -408,6 +457,9 @@ export function checkRecord(draft, ctx = {}) {
   let carId = null;
   if (partyId && !refs.partyById.has(partyId)) fail('not-found', 'party', MESSAGES.notFound);
   const partyChosen = Boolean(partyId) || hasName(pending.party);
+  // «Передать» / «Зачесть работы»: an out from a car goes to a contractor (a legacy
+  // «Разница по бартеру» out without a кто stays editable).
+  if (carOut && kind === 'out' && !imported && !partyChosen) fail('need-party', 'party', MESSAGES.carGive);
   if ((kind === 'out' || kind === 'in') && !debtMode) {
     categoryId = draft.category_id ?? null;
     const category = categoryId ? refs.categoryById.get(categoryId) ?? null : null;
@@ -415,6 +467,9 @@ export function checkRecord(draft, ctx = {}) {
     else if (!category) fail('not-found', 'category', MESSAGES.notFound);
     else if (category.kind !== kind) fail('wrong-category', 'category', 'Категория не подходит к записи');
     else if ((kind === 'out' ? SERVICE_OUT : SERVICE_IN).has(category.code)) {
+      fail('service-category', 'category', 'Эту категорию приложение ставит само');
+    } else if (carIncome && wallet && !carWallet) {
+      // «Машина по бартеру» outside a car: the app sets it with «Получили машину» only.
       fail('service-category', 'category', 'Эту категорию приложение ставит само');
     }
 
@@ -425,10 +480,13 @@ export function checkRecord(draft, ctx = {}) {
 
     objectId = draft.object_id ?? null;
     if (category?.car_field) {
-      carId = draft.car_id ?? null;
+      // On a car wallet the car is the wallet itself (flatten files a row under car_id
+      // first): missing → the wallet, another car → refused.
+      carId = draft.car_id ?? (carWallet ? walletId : null);
       const car = walletOf(carId);
       if (!carId) fail('need-car', 'object', 'Выберите машину');
       else if (car?.kind !== 'car') fail('not-found', 'object', MESSAGES.notFound);
+      else if (carWallet && carId !== walletId) fail('not-found', 'object', MESSAGES.notFound);
       objectId = car?.car?.object_id ?? null;
     } else if (category?.object_rule === 'hidden') {
       objectId = null;
@@ -448,9 +506,36 @@ export function checkRecord(draft, ctx = {}) {
       const purpose = refs.purposeById.get(purposeId);
       if (!purpose) fail('not-found', 'purpose', MESSAGES.notFound);
       else if (category && !fits(purpose.category_id)) fail('wrong-purpose', 'purpose', 'Это «за что» из другой категории');
+      // The receipt has no «за что»; an imported «Доход при продаже» keeps its own.
+      else if (carIncome && carWallet && !imported) fail('wrong-purpose', 'purpose', MESSAGES.receiptPurpose);
     } else if (hasName(pending.purpose) && category && !fits(pending.purpose.category_id)) {
       fail('wrong-purpose', 'purpose', 'Это «за что» из другой категории');
     }
+  }
+
+  // Cars (stage-6 plan §3.1): one receipt per car; the records on a car wallet share its
+  // currency once it has other records.
+  if (carWallet && carRecords) {
+    const others = carRecords(carWallet.id).filter((row) => !row.deleted_at && row.id !== excludeId);
+    if (carIncome && !purposeId && !imported) {
+      const receipt = carReceiptOf(others, carWallet.id, refs);
+      if (receipt) fail('car-received', 'wallet', `У «${carWallet.name}» уже есть «Получили» (№ ${receipt.number}) — измените её`);
+    }
+    const keptCurrency = imported && before.currency === currency;
+    if (currencyOk && !keptCurrency && others.length && currency !== carWallet.currency) {
+      fail('car-currency', 'currency', carCurrencyText(carWallet.name, carWallet.currency));
+    }
+  }
+
+  // The month a payment of a template is for (SPEC §7.7): both or none.
+  const templateId = draft.template_id ?? null;
+  const period = draft.period ?? null;
+  if ((templateId === null) !== (period === null) || (period !== null && !isMonth(period))
+    || (templateId !== null && (typeof templateId !== 'string' || !templateId))) {
+    fail('template', 'template', MESSAGES.templateMonth);
+  } else if (templateId && templatePaid) {
+    const paid = templatePaid(templateId, period, { excludeId });
+    if (paid !== null && paid !== undefined) warn('template-paid', 'template', `За ${monthLabel(period)} уже есть оплата № ${paid}`);
   }
 
   // Debts and loans (SPEC §4.2, §7.2; stage-5 plan §3.1).
@@ -518,8 +603,26 @@ export function checkRecord(draft, ctx = {}) {
   const ownRates = excludeId ? refs.rates.filter((row) => row.record_id !== excludeId) : refs.rates;
   let rate = null;
   let rateTyped = false;
+  const receiptRate = carWallet?.car?.receipt_rate;
   if (currency === 'KGS' || !currencyOk) rate = RATE_ONE;
-  else if (somExchange) rate = null;
+  else if (carOut && imported && before.currency === currency && isPositiveInteger(before.rate)) {
+    // An imported record keeps its own rate (the re-pricing never touches it either).
+    rate = before.rate;
+  } else if (carOut && isPositiveInteger(receiptRate) && currency === carWallet.currency) {
+    // Out or move from a car (SPEC §4.3 «Курс записей машины»): the car card's receipt
+    // rate, whatever came in the draft — before the сом exchange rule, which would take
+    // the rate from the two amounts. Never written to «Курсы».
+    rate = receiptRate;
+  } else if (carOut) {
+    // No receipt yet: a rate given, else the rate on the date; the receipt re-prices it.
+    if (draft.rate !== null && draft.rate !== undefined) {
+      if (isPositiveInteger(draft.rate)) rate = draft.rate;
+      else fail('no-rate', 'rate', 'Введите курс');
+    } else if (dateOk) {
+      rate = rateOn(ownRates, currency, date)?.rate ?? null;
+      if (!rate) fail('no-rate', 'rate', noRateMessage(currency, date));
+    }
+  } else if (somExchange) rate = null;
   else if (draft.rate !== null && draft.rate !== undefined) {
     if (isPositiveInteger(draft.rate)) {
       rate = draft.rate;
@@ -531,7 +634,13 @@ export function checkRecord(draft, ctx = {}) {
   }
 
   let computed = null;
-  if (amountOk && currencyOk && (kind !== 'move' || (isPositiveInteger(toAmount) && CODES.has(toCurrency))) && (rate || somExchange)) {
+  if (carOut) {
+    if (amountOk && currencyOk && rate && (kind === 'out' || (isPositiveInteger(toAmount) && CODES.has(toCurrency)))) {
+      computed = carComputed({
+        kind, currency, amount, rate, toCurrency, toAmount, date, dateOk, ownRates, before: imported ? before : null, card: carWallet.car,
+      }, fail);
+    }
+  } else if (amountOk && currencyOk && (kind !== 'move' || (isPositiveInteger(toAmount) && CODES.has(toCurrency))) && (rate || somExchange)) {
     try {
       computed = computeRates({
         currency, amount, rate, toCurrency: kind === 'move' ? toCurrency : null, toAmount: kind === 'move' ? toAmount : null,
@@ -551,6 +660,17 @@ export function checkRecord(draft, ctx = {}) {
   // Warnings: minus on the record's date, rate off by more than 5 %, archived wallet,
   // a new name that looks like an existing one, more received than sent.
   const outflow = (kind === 'out' && !credit) || kind === 'move';
+  // A car's minus (SPEC §7.2 «как минус кошелька»): only the outflow side, on the date.
+  if (carOut && amountOk && currencyOk && dateOk && (balanceAt || carRecords)) {
+    const held = balanceAt
+      ? balanceAt(carWallet.id, currency, date, { excludeId })
+      : balanceOnDate(carRecords(carWallet.id), carWallet.id, currency, date, { excludeId });
+    if (Number.isSafeInteger(held) && held - amount < 0) {
+      const lead = `Остаток «${carWallet.name}» — ${formatMoney(held, currency)}, после записи`;
+      const after = formatMoney(held - amount, currency);
+      warn('minus-car', 'wallet', `${lead} ${after}`, { lead, amount: after });
+    }
+  }
   if (balanceAt && outflow && wallet && wallet.kind !== 'car' && !wallet.boss && amountOk && currencyOk && dateOk) {
     const before = balanceAt(wallet.id, currency, date, { excludeId });
     if (Number.isSafeInteger(before) && before - amount < 0) {
@@ -601,7 +721,6 @@ export function checkRecord(draft, ctx = {}) {
   // into «в т. ч. проценты», SPEC §11) is «переплата процентов» until the terms are fixed.
   // Only new interest: an edit that keeps the record's own interest on its loan says nothing
   // (ctx.before — the stored record of an edit).
-  const before = ctx.before ?? null;
   const keptInterest = before?.debt === 'repay' && before.loan_id === loan?.id && before.interest === interest;
   if (repay && loan && (loan.interest ?? 'none') === 'none' && Number.isSafeInteger(interest) && interest > 0 && !keptInterest) {
     const party = partyLabel(refs.partyById.get(loan.party_id)?.name ?? '');
@@ -610,7 +729,8 @@ export function checkRecord(draft, ctx = {}) {
       { lead: `Заём ${party} без процентов:`, amount: `${money} станет переплатой процентов` });
   }
 
-  if (computed && dateOk) {
+  // A car's records take the receipt rate by rule: no «курс отличается» for them.
+  if (computed && dateOk && !carOut) {
     const jumps = [];
     const check = (code, value, withSymbol) => {
       const ref = rateOn(ownRates, code, date)?.rate;
@@ -646,7 +766,8 @@ export function checkRecord(draft, ctx = {}) {
   for (const tag of pending.tags ?? []) if (hasName(tag)) similar(refs.tags, tag.name);
   if (hasName(pending.person) && !toWalletId) similar(refs.wallets.filter((row) => row.kind !== 'car'), pending.person.name);
 
-  if (kind === 'move' && !exchange && isPositiveInteger(toAmount) && amountOk && toAmount > amount) {
+  // A car sold above its valuation is normal (a negative difference): no «Получено больше».
+  if (kind === 'move' && !exchange && !carOut && isPositiveInteger(toAmount) && amountOk && toAmount > amount) {
     warn('more-received', 'to_amount', 'Получено больше, чем списано');
   }
 
@@ -682,11 +803,47 @@ export function checkRecord(draft, ctx = {}) {
       interest_kgs: interestKgsValue,
       loan_id: borrow || repay ? loanId : null,
       due_date: dueDate,
+      template_id: templateId,
+      period: templateId ? period : null,
     };
   } else if (!errors.length) {
     fail('invalid', null, 'Запись не сложилась — проверьте поля');
   }
   return result();
+}
+
+// rate, amount_kgs and to_rate of an out or a move from a car (stage-6 plan §3.1): the out
+// at its rate; the move's amount_kgs is «получено_kgs» (SPEC §4.4, car-math.js carMoveKgs)
+// and its to_rate RATE_ONE (to сом), the same rate (the car's currency) or the rate of
+// to_currency on the date (computeRates is not used). before: the stored record of an
+// imported edit (its own to_rate stays). → { rate, amountKgs, toRate } or null (fail called).
+function carComputed({ kind, currency, amount, rate, toCurrency, toAmount, date, dateOk, ownRates, before, card }, fail) {
+  try {
+    if (kind === 'out') {
+      const amountKgs = currency === 'KGS' ? amount : toKgs(amount, rate);
+      if (!Number.isSafeInteger(amountKgs)) throw new RangeError('Слишком большая сумма');
+      return { rate, amountKgs, toRate: null };
+    }
+    let toRate = null;
+    if (toCurrency === 'KGS') toRate = RATE_ONE;
+    else if (toCurrency === currency) toRate = rate;
+    else if (before && before.to_currency === toCurrency && isPositiveInteger(before.to_rate)) toRate = before.to_rate;
+    else if (dateOk) toRate = rateOn(ownRates, toCurrency, date)?.rate ?? null;
+    if (!isPositiveInteger(toRate)) {
+      if (dateOk) fail('no-rate', 'to_currency', noRateMessage(toCurrency, date));
+      return null;
+    }
+    const move = {
+      kind, currency, amount, rate, to_currency: toCurrency, to_amount: toAmount, to_rate: toRate, date, import_ref: null,
+    };
+    const { received_kgs: amountKgs } = carMoveKgs(move, { ...(card ?? {}), receipt_rate: rate }, { rates: ownRates });
+    if (!Number.isSafeInteger(amountKgs)) throw new RangeError('Слишком большая сумма');
+    return { rate, amountKgs, toRate };
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    fail('bad-amount', 'amount', 'Слишком большая сумма');
+    return null;
+  }
 }
 
 const LOAN_INTEREST = new Set(['none', 'month', 'fixed']);
@@ -821,23 +978,93 @@ async function writeTypedRate(draft, fields, today) {
   await setRate({ currency: fields.currency, date: fields.date, rate: fields.rate }, { today });
 }
 
+// An out or a move from a car: its rate is the receipt rate, never a typed one for «Курсы».
+const fromCar = (fields, refs) => fields.kind !== 'in' && refs.walletById.get(fields.wallet_id)?.kind === 'car';
+
+const isLive = (row) => !row.deleted_at;
+const byNumber = (a, b) => (a.number ?? 0) - (b.number ?? 0);
+
+// The live records of a car wallet: its own (wallet_id) and those moved into it
+// (to_wallet_id), by the indexes (inside the writer's transaction).
+async function liveCarRecords(carId) {
+  const byId = new Map();
+  for (const field of ['wallet_id', 'to_wallet_id']) {
+    for (const row of await db.records.where(field).equals(carId).toArray()) if (isLive(row)) byId.set(row.id, row);
+  }
+  return [...byId.values()];
+}
+
+// The car rules of plan §3.1 for a record that comes back exactly as it was («Вернуть»,
+// «Отменить» of an edit; inside the writer's transaction, before it is written): a second
+// «Получили» of the car → 'car-received'; another currency than the car's while it has
+// other live records → 'car-currency'. Imported records keep theirs, as in checkRecord.
+async function checkCarBack(record) {
+  if (!record || record.import_ref) return;
+  const car = record.wallet_id ? await db.wallets.get(record.wallet_id) : null;
+  if (car?.kind !== 'car') return;
+  const categories = await db.categories.bulkGet(idList(record.category_id));
+  const incomes = await db.categories.where('code').equals('car_income').toArray();
+  const refs = makeRefs({ wallets: [car], categories: [...categories.filter(Boolean), ...incomes] });
+  const others = (await liveCarRecords(car.id)).filter((row) => row.id !== record.id);
+  if (isCarReceipt({ ...record, deleted_at: null }, refs)) {
+    const receipt = carReceiptOf(others, car.id, refs);
+    if (receipt) {
+      throw new LedgerError(`У «${car.name}» уже есть «Получили» (№ ${receipt.number}) — измените её`, { code: 'car-received', field: 'wallet' });
+    }
+  }
+  if (others.length && record.currency !== car.currency) {
+    throw new LedgerError(carCurrencyText(car.name, car.currency), { code: 'car-currency', field: 'currency' });
+  }
+}
+
+// The stage-6 members of checkRecord's ctx, read from the database inside the writer's
+// transaction whatever the caller passed (plan §3.1: the refusals hold without the form):
+// carRecords of the draft's car wallets, templatePaid of its template month.
+async function writerCtx(draft, refs) {
+  const cars = new Map();
+  for (const id of idList(draft.wallet_id, draft.to_wallet_id)) {
+    if (refs.walletById.get(id)?.kind === 'car') cars.set(id, await liveCarRecords(id));
+  }
+  const paid = typeof draft.template_id === 'string' && draft.template_id && isMonth(draft.period)
+    ? (await db.records.where('[template_id+period]').equals([draft.template_id, draft.period]).toArray()).filter(isLive).sort(byNumber)
+    : [];
+  return {
+    carRecords: (id) => cars.get(id) ?? [],
+    templatePaid: (templateId, period, { excludeId = null } = {}) => paid
+      .find((row) => row.template_id === templateId && row.period === period && row.id !== excludeId)?.number ?? null,
+  };
+}
+
+// The template a new payment points at must be live (plan §3.1, ledger part).
+async function checkTemplateLink(fields) {
+  if (!fields.template_id) return;
+  const template = await db.templates.get(fields.template_id);
+  if (!template || template.deleted_at) throw new LedgerError(MESSAGES.templateDeleted, { code: 'template', field: 'template' });
+}
+
 // A new record from the form (no draft.id; pending new names go through save.js
 // saveDraft). Refs of the referenced rows and the rates of its currencies are read
-// inside the transaction, then checkRecord; the first error is thrown as LedgerError.
-// A typed rate → «Курсы»; a borrow with draft.new_loan → its loan first (кто, currency
-// and start date of the record); the record (number = max + 1); an exchange → its rate
-// row. All in one transaction: a failed save leaves no loan behind.
-// → { record, loan /* the new loan or null */, warnings } (minus warnings need
-// opts.balanceAt, debt warnings opts.debtAt).
+// inside the transaction, then checkRecord (with carRecords and templatePaid from the
+// database); the first error is thrown as LedgerError. A payment of a template needs a
+// live template ('template'). A typed rate → «Курсы» (not of an out or move from a car);
+// a borrow with draft.new_loan → its loan first (кто, currency and start date of the
+// record); the record (number = max + 1); an exchange → its rate row; a record of a car →
+// syncCar (its receipt keeps the card and the rate of the car's other records). All in
+// one transaction: a failed save leaves no loan behind.
+// → { record, loan /* the new loan or null */, warnings, repriced: [{ before, after }],
+// cars: [{ before, after }] } (minus warnings need opts.balanceAt, debt warnings
+// opts.debtAt; a car's minus is counted from its records without balanceAt).
 export async function saveRecord(draft, { today = todayIso(), balanceAt = null, debtAt = null } = {}) {
   return write(RECORD_TABLES, async () => {
     if (draft?.id) throw new LedgerError('Правка записи — через updateRecord', { code: 'invalid' });
     if (hasPendingNames(draft?.new_names)) throw new LedgerError('Новые имена сохраняет форма', { code: 'invalid' });
     const { new_names: _names, ...clean } = draft ?? {};
     const refs = await draftRefs(clean);
-    const { errors, warnings, fields, loan: loanFields } = checkRecord(clean, { today, refs, balanceAt, debtAt });
+    const extra = await writerCtx(clean, refs);
+    const { errors, warnings, fields, loan: loanFields } = checkRecord(clean, { today, refs, balanceAt, debtAt, ...extra });
     if (errors.length) throw firstError(errors);
-    await writeTypedRate(clean, fields, today);
+    await checkTemplateLink(fields);
+    if (!fromCar(fields, refs)) await writeTypedRate(clean, fields, today);
     let loan = null;
     if (loanFields) {
       loan = await insertRow('loans', { ...loanFields, deleted_at: null });
@@ -845,8 +1072,9 @@ export async function saveRecord(draft, { today = todayIso(), balanceAt = null, 
     }
     const record = await insertRow('records', recordShape({ ...fields, number: await nextNumber() }));
     await syncExchangeRate(record, null);
-    return { record, loan, warnings };
-  }, ({ record }) => [record.id]);
+    const { repriced, cars } = await syncCars([record.wallet_id, record.to_wallet_id], { written: record, previous: null });
+    return { record, loan, warnings, repriced, cars };
+  }, ({ record, repriced }) => [record.id, ...repriced.map(({ after }) => after.id)]);
 }
 
 // The draft fields of a stored record (what the form would send for it unchanged).
@@ -877,6 +1105,9 @@ function draftOf(record) {
     loan_id: record.loan_id ?? null,
     // Without it an edit of any imported credit would wipe its срок.
     due_date: record.due_date ?? null,
+    // An edit keeps the payment of its template month (stage 6).
+    template_id: record.template_id ?? null,
+    period: record.period ?? null,
   };
 }
 
@@ -914,8 +1145,9 @@ async function liveRecord(id) {
 // to_currency, the wallets or the rate changed — with the record's own rate unless a new
 // one came in the draft; a changed currency never reuses the old rate. interest_kgs of a
 // repay follows settle / interest or a recomputed amount_kgs. A pay or refund in the debt's
-// currency without `settle` in the draft settles its (new) amount. Nothing changed → no
-// write, before: null. → { record, before, warnings }
+// currency without `settle` in the draft settles its (new) amount. A record of a car →
+// syncCar of its car (both cars when the edit moves it). Nothing changed → no write,
+// before: null. → { record, before, warnings, repriced: [{ before, after }], cars: [{ before, after }] }
 export async function updateRecord(id, draft, { today = todayIso(), balanceAt = null, debtAt = null } = {}) {
   return write(RECORD_TABLES, async () => {
     const current = await liveRecord(id);
@@ -942,7 +1174,10 @@ export async function updateRecord(id, draft, { today = todayIso(), balanceAt = 
     if (!newRate) next.rate_typed = false;
 
     const refs = await draftRefs(next);
-    const { errors, warnings, fields } = checkRecord(next, { today, refs, balanceAt, debtAt, excludeId: id, before: current });
+    const extra = await writerCtx(next, refs);
+    const { errors, warnings, fields } = checkRecord(next, {
+      today, refs, balanceAt, debtAt, excludeId: id, before: current, ...extra,
+    });
     if (errors.length) throw firstError(errors);
     if (!moneyChanged) {
       Object.assign(fields, { rate: current.rate, amount_kgs: current.amount_kgs, to_rate: current.to_rate });
@@ -958,12 +1193,15 @@ export async function updateRecord(id, draft, { today = todayIso(), balanceAt = 
     for (const [field, value] of Object.entries(fields)) {
       if (!sameValue(value, current[field])) diff[field] = value;
     }
-    if (!Object.keys(diff).length) return { record: current, before: null, warnings };
-    await writeTypedRate(next, fields, today);
+    if (!Object.keys(diff).length) return { record: current, before: null, warnings, repriced: [], cars: [] };
+    if (!fromCar(fields, refs)) await writeTypedRate(next, fields, today);
     const record = await updateRow('records', id, diff);
     await syncExchangeRate(record, current);
-    return { record, before: current, warnings };
-  }, ({ record, before }) => (before ? [record.id] : []));
+    const { repriced, cars } = await syncCars([current.wallet_id, current.to_wallet_id, record.wallet_id, record.to_wallet_id], {
+      written: record, previous: current,
+    });
+    return { record, before: current, warnings, repriced, cars };
+  }, ({ record, before, repriced }) => (before ? [record.id, ...repriced.map(({ after }) => after.id)] : []));
 }
 
 const OPENING_CHANGES = new Set(['amount', 'date', 'rate', 'rate_typed', 'note']);
@@ -1013,10 +1251,116 @@ export async function updateOpening(id, changes = {}, { today = todayIso() } = {
   }, ({ record, before }) => (before ? [record.id] : []));
 }
 
+// Cars (stage-6 plan §3.2) ---------------------------------------------------------------
+
+const RECEIPT_FIELDS = ['date', 'rate', 'party_id', 'currency'];
+
+// The card of a car wallet that has none yet (dict.js newCarCard, same shape).
+const emptyCard = (name) => ({
+  title: name, plate_vin: null, buyer_id: null, object_id: null, apartment: null, location: null, receipt_rate: null,
+  received_date: null, legacy: false,
+});
+
+// After a write of a record of the car `carId` (inside the writer's transaction):
+// 1. its receipt (car-math.js carReceiptOf of its live records); none → the card keeps
+//    its fields (a deleted receipt still prices new records);
+// 2. the card follows the receipt: wallets.currency, car.receipt_rate, received_date,
+//    buyer_id — one updateRow ('car-receipt') only when something differs. A legacy car
+//    only when `written` is its receipt and this write set or changed its date, rate, кто
+//    or currency (previous: the record before the write, null for a new one or a restore);
+// 3. every other live, non-imported record ON the car (never a receipt) in its currency
+//    whose rate is not the receipt rate is re-priced: rate, amount_kgs (toKgs; a move: carMoveKgs), to_rate
+//    of a same-currency move — each with its audit row ('car-rate').
+// → { repriced: [{ before, after }], car: { before, after } | null }
+async function syncCar(carId, { written = null, previous = null } = {}) {
+  const car = carId ? await db.wallets.get(carId) : null;
+  if (car?.kind !== 'car') return { repriced: [], car: null };
+  const records = await liveCarRecords(carId);
+  const categories = await db.categories.where('code').equals('car_income').toArray();
+  const carRefs = makeRefs({ wallets: [car], categories });
+  const receipt = carReceiptOf(records, carId, carRefs);
+  let current = car;
+  let change = null;
+  if (receipt) {
+    const changedNow = written?.id === receipt.id
+      && (!previous || RECEIPT_FIELDS.some((field) => (previous[field] ?? null) !== (written[field] ?? null)));
+    if (!car.car?.legacy || changedNow) {
+      const card = car.car ?? emptyCard(car.name);
+      const next = { receipt_rate: receipt.rate ?? null, received_date: receipt.date, buyer_id: receipt.party_id ?? null };
+      const differs = car.currency !== receipt.currency
+        || Object.entries(next).some(([field, value]) => (card[field] ?? null) !== value);
+      if (differs) {
+        current = await updateRow('wallets', carId, { currency: receipt.currency, car: { ...card, ...next } }, 'car-receipt');
+        change = { before: car, after: current };
+      }
+    }
+  }
+  const rate = current.car?.receipt_rate;
+  const repriced = [];
+  if (isPositiveInteger(rate)) {
+    for (const record of records.sort(byNumber)) {
+      // A receipt's rate is the user's own: never re-priced (not even a second one).
+      if (record.wallet_id !== carId || record.import_ref || record.id === receipt?.id || isCarReceipt(record, carRefs)) continue;
+      if (record.currency === 'KGS' || record.currency !== current.currency || record.rate === rate) continue;
+      const changes = { rate };
+      if (record.kind === 'move') {
+        const toCurrency = record.to_currency ?? record.currency;
+        changes.to_rate = toCurrency === 'KGS' ? RATE_ONE : toCurrency === record.currency ? rate : record.to_rate;
+        const move = { ...record, rate, to_rate: changes.to_rate };
+        changes.amount_kgs = carMoveKgs(move, current.car, { rates: [] }).received_kgs;
+      } else {
+        changes.amount_kgs = toKgs(record.amount ?? 0, rate);
+      }
+      repriced.push({ before: record, after: await updateRow('records', record.id, changes, 'car-rate') });
+    }
+  }
+  return { repriced, car: change };
+}
+
+// syncCar of every car among the wallet ids (each once). → { repriced, cars }
+async function syncCars(walletIds, options) {
+  const repriced = [];
+  const cars = [];
+  for (const id of idList(walletIds)) {
+    const result = await syncCar(id, options);
+    repriced.push(...result.repriced);
+    if (result.car) cars.push(result.car);
+  }
+  return { repriced, cars };
+}
+
+// The «Отменить» of a save or an edit of a car record (revert: its { repriced, cars }):
+// each re-priced record and car card goes back to its `before` — only if every stored
+// row is still exactly its `after`, else 'stale' and nothing changes (the caller's
+// transaction rolls back). Audit 'undo' each. → ids of the records put back
+async function revertCarSync(revert) {
+  const repriced = revert?.repriced ?? [];
+  const cars = revert?.cars ?? [];
+  for (const { after } of repriced) {
+    if (!sameRow(await db.records.get(after.id), after)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+  }
+  for (const { after } of cars) {
+    if (!sameRow(await db.wallets.get(after.id), after)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+  }
+  for (const { before, after } of repriced) {
+    await db.records.put(before);
+    await writeAudit('records', before.id, 'undo', after, before);
+  }
+  for (const { before, after } of cars) {
+    await db.wallets.put(before);
+    await writeAudit('wallets', before.id, 'undo', after, before);
+  }
+  return repriced.map(({ before }) => before.id);
+}
+
 // Undo of an edit (toast «Отменить»): `before` comes back exactly — same id, its own
 // updated_at — with an 'undo' audit row; the exchange's rate row follows. A record
-// deleted meanwhile → 'deleted' (an old toast never brings a deleted record back). → record
-export async function undoUpdate(before, { after = null } = {}) {
+// deleted meanwhile → 'deleted' (an old toast never brings a deleted record back).
+// revert: { repriced, cars } of the edit being undone (stage 6, a car record): put back
+// as revertCarSync says; then syncCar as after any write. The car rules hold for `before`
+// (checkCarBack: 'car-received', 'car-currency'). → record
+export async function undoUpdate(before, { after = null, revert = null } = {}) {
+  let changed = [];
   return write(STARTED_TABLES, async () => {
     await checkStarted();
     const current = await liveRecord(before?.id);
@@ -1025,6 +1369,7 @@ export async function undoUpdate(before, { after = null } = {}) {
     // pointed at again.
     if (after && current.updated_at !== after.updated_at) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
     if (await lostReference(before)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    await checkCarBack(before);
     // The loan the old version pointed at may have changed meanwhile (the edit freed it):
     // gone, another lender or another currency → stale; soft-deleted → back with it, as
     // restoreRecord does.
@@ -1038,9 +1383,14 @@ export async function undoUpdate(before, { after = null } = {}) {
     await db.records.put(before);
     await writeAudit('records', before.id, 'undo', current, before);
     if (loan?.deleted_at) await updateRow('loans', loan.id, { deleted_at: null }, 'restore');
+    const reverted = await revertCarSync(revert);
     await syncExchangeRate(before, current);
+    const { repriced } = await syncCars([current.wallet_id, current.to_wallet_id, before.wallet_id, before.to_wallet_id], {
+      written: before, previous: current,
+    });
+    changed = [before.id, ...reverted, ...repriced.map((row) => row.after.id)];
     return before;
-  }, (record) => [record.id]);
+  }, () => changed);
 }
 
 // Soft-deletes a loan nobody live points at any more (inside a writer's transaction).
@@ -1055,9 +1405,11 @@ async function dropUnusedLoan(loanId) {
 // «Удалить» (invariant 6): deleted_at and the reason, the number stays taken; an
 // exchange's rate row goes. Already deleted → returned as it is. dropLoan (a loan id):
 // that loan is soft-deleted in the same transaction when no other live record points at
-// it («Отменить» of a borrow that opened its loan: both go). → record
-export async function deleteRecord(id, { reason = '', dropLoan = null } = {}) {
-  let changed = false;
+// it («Отменить» of a borrow that opened its loan: both go). revert: { repriced, cars }
+// of the save being undone (stage 6, «Отменить» of a car record): put back as
+// revertCarSync says. A record of a car → syncCar. → record
+export async function deleteRecord(id, { reason = '', dropLoan = null, revert = null } = {}) {
+  let changed = [];
   return write(RECORD_TABLES, async () => {
     const record = id ? await db.records.get(id) : null;
     if (!record) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
@@ -1067,32 +1419,42 @@ export async function deleteRecord(id, { reason = '', dropLoan = null } = {}) {
       await db.records.put(after);
       await writeAudit('records', id, 'delete', record, after);
       await syncExchangeRate(after);
-      changed = true;
+      changed.push(id);
     }
     if (dropLoan) await dropUnusedLoan(dropLoan);
+    changed.push(...await revertCarSync(revert));
+    if (changed.length) {
+      const { repriced } = await syncCars([record.wallet_id, record.to_wallet_id], { written: after, previous: record });
+      changed.push(...repriced.map((row) => row.after.id));
+    }
     return after;
-  }, (record) => (changed ? [record.id] : []));
+  }, () => changed);
 }
 
 // «Вернуть» from «Удалённые» or the toast: the same record and number back; an exchange
 // gets its rate row again; a soft-deleted loan the record points at comes back with it
-// (SPEC §7.5). Live already → returned as it is. → record
+// (SPEC §7.5); a record of a car → syncCar (a restored receipt sets the card again). A
+// second «Получили» of the car or another currency than its records' → 'car-received' /
+// 'car-currency' (checkCarBack), nothing changes.
+// Live already → returned as it is. → record
 export async function restoreRecord(id) {
-  let changed = false;
+  let changed = [];
   return write(STARTED_TABLES, async () => {
     await checkStarted();
     const record = id ? await db.records.get(id) : null;
     if (!record) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
     if (!record.deleted_at) return record;
+    await checkCarBack(record);
     const after = { ...record, deleted_at: null, delete_reason: null };
     await db.records.put(after);
     await writeAudit('records', id, 'restore', record, after);
     await syncExchangeRate(after);
     const loan = record.loan_id ? await db.loans.get(record.loan_id) : null;
     if (loan?.deleted_at) await updateRow('loans', loan.id, { deleted_at: null }, 'restore');
-    changed = true;
+    const { repriced } = await syncCars([after.wallet_id, after.to_wallet_id], { written: after, previous: null });
+    changed = [id, ...repriced.map((row) => row.after.id)];
     return after;
-  }, (record) => (changed ? [record.id] : []));
+  }, () => changed);
 }
 
 // Loans (stage-5 plan §3.3) ------------------------------------------------------------
@@ -1200,14 +1562,21 @@ export async function restoreLoan(id) {
 // the balance by the wallet's records at the end of `date` (the opening rule of
 // balanceAt), diff = fact − balance, and for a diff ≠ 0 one «Корректировка» record (in
 // for a plus, out for a minus) of |diff| on that date, at the rate on the date, with the
-// note given or «Сверка остатка: по записям N, факт M». Cars → 'car-later'; nothing to
-// write → 'no-difference'. Undo: deleteRecord of each with reason «Отменено».
+// note given or «Сверка остатка: по записям N, факт M». A car (stage 6, SPEC §7.3
+// «Сверить остаток машины»): facts only in the car's currency ('car-currency'), the rate
+// is the card's receipt rate (none yet → the rate on the date). Nothing to write →
+// 'no-difference'. Undo: deleteRecord of each with reason «Отменено».
 // → { records, diffs: [{ currency, before, fact, diff }] }
 export async function addAdjustments(walletId, date, facts, { note = '', today = todayIso() } = {}) {
   return write(RECORD_TABLES, async () => {
     const wallet = walletId ? await db.wallets.get(walletId) : null;
     if (!wallet) throw new LedgerError('Кошелёк не найден', { code: 'not-found', field: 'wallet' });
-    if (wallet.kind === 'car') throw new LedgerError('Записи машин появятся на этапе 6', { code: 'car-later', field: 'wallet' });
+    const car = wallet.kind === 'car';
+    for (const fact of car ? facts ?? [] : []) {
+      if (fact?.currency !== wallet.currency) {
+        throw new LedgerError(carCurrencyText(wallet.name, wallet.currency), { code: 'car-currency', field: 'currency' });
+      }
+    }
     checkDate(date, today);
     const given = cleanName(note);
     if (given.length > LIMITS.note) throw new LedgerError(`Заметка — не длиннее ${LIMITS.note} знаков`, { code: 'long-note', field: 'note' });
@@ -1239,7 +1608,8 @@ export async function addAdjustments(walletId, date, facts, { note = '', today =
       const kind = diff > 0 ? 'in' : 'out';
       const category = adjustment(kind);
       if (!category) throw new LedgerError('Нет категории «Корректировка»', { code: 'not-found', field: 'category' });
-      const rate = (await rateOnDate(fact.currency, date))?.rate ?? null;
+      const receiptRate = car ? wallet.car?.receipt_rate : null;
+      const rate = isPositiveInteger(receiptRate) && fact.currency !== 'KGS' ? receiptRate : (await rateOnDate(fact.currency, date))?.rate ?? null;
       if (!isPositiveInteger(rate)) throw new LedgerError(noRateMessage(fact.currency, date), { code: 'no-rate', field: 'rate' });
       const money = (value) => formatMoney(value, fact.currency);
       records.push(await insertRecord({
@@ -1358,6 +1728,356 @@ export async function undoCarRecords(moved = []) {
     }
     return moved.map(({ before }) => before.id);
   }, (ids) => ids);
+}
+
+// Templates (regular payments, SPEC §7.7; stage-6 plan §3.3) ----------------------------
+
+// Scope of every template write: the template, a record it links, the rows its draft
+// points at and the log (undos add settings: checkStarted).
+export const TEMPLATE_TABLES = ['templates', 'records', 'wallets', 'categories', 'parties', 'objects', 'purposes', 'tags', 'audit_log'];
+const TEMPLATE_UNDO_TABLES = [...TEMPLATE_TABLES, 'settings'];
+// What updateTemplate changes (skipped and deleted_at have their own writers).
+export const TEMPLATE_FIELDS = ['title', 'day', 'draft', 'amount_fixed', 'start_month', 'end_month', 'active'];
+const TEMPLATE_TITLE_MAX = 60;
+const SKIP_REASON_MAX = 80;
+const TEMPLATE_KINDS = new Set(['out', 'in', 'move']);
+// Categories a template never takes: the app's own (openings, corrections, loans, cars).
+const TEMPLATE_SERVICE = new Set(['opening', 'adjustment', 'loan', 'loan_interest', 'car_income']);
+const DRAFT_KEYS = ['kind', 'wallet_id', 'to_wallet_id', 'currency', 'to_currency', 'amount', 'category_id', 'purpose_id', 'party_id',
+  'object_id', 'car_id', 'tag_ids', 'note'];
+const DRAFT_DEFAULTS = { currency: 'KGS', tag_ids: [], note: '' };
+const TEMPLATE_TEXT = {
+  kind: 'Регулярным бывает расход, приход, перевод и «Выдать»',
+  car: 'Регулярный не бывает из машины или в машину',
+  stale: 'Регулярный уже изменён — отменять нечего',
+  notSkipped: 'Этот месяц не пропущен',
+  linked: 'Запись уже оплата регулярного',
+};
+
+// The template draft of a record (stage-6 plan §3.3; «Повторять каждый месяц», «Как в
+// последней оплате»): its kind, wallets, currencies, amount and the layers; a «Выдать» is
+// a move to a person. Every key present, missing ones null (tag_ids [], note '').
+export function templateDraftOf(record) {
+  const move = record?.kind === 'move';
+  return {
+    kind: record?.kind ?? null,
+    wallet_id: record?.wallet_id ?? null,
+    to_wallet_id: move ? record.to_wallet_id ?? null : null,
+    currency: record?.currency ?? 'KGS',
+    to_currency: move ? record.to_currency ?? record.currency ?? null : null,
+    amount: record?.amount ?? null,
+    category_id: record?.category_id ?? null,
+    purpose_id: record?.purpose_id ?? null,
+    party_id: record?.party_id ?? null,
+    object_id: record?.object_id ?? null,
+    car_id: record?.car_id ?? null,
+    tag_ids: [...(record?.tag_ids ?? [])],
+    note: record?.note ?? '',
+  };
+}
+
+// Whether two template drafts are the same, key by key (a missing key counts as its
+// default): the seed and the 1.7.x import write drafts with fewer keys or another order.
+export function sameTemplateDraft(a, b) {
+  return DRAFT_KEYS.every((key) => sameValue(a?.[key] ?? DRAFT_DEFAULTS[key] ?? null, b?.[key] ?? DRAFT_DEFAULTS[key] ?? null));
+}
+
+// Pure. The fields of a template (stage-6 plan §3.3): title 1–60 characters (clean), day
+// 1–31, start_month 'YYYY-MM', end_month null or not before start_month, amount_fixed and
+// active booleans, the draft: kind out / in / move without a debt, wallet (and the «куда»
+// of a move) existing and not a car, an existing category of the kind that is not the
+// app's own (in / out), a known currency, amount > 0 when fixed (≥ 0 or null when
+// approximate). refs: wallets and categories the draft points at. partial (updates): only
+// the keys present are checked; stored (the template row) completes the month order and
+// the amount rule. → { ok, errors: [{ code, field, message }], fields /* the clean ones */ }
+export function checkTemplate(fields, { refs = makeRefs(), partial = false, stored = null } = {}) {
+  const input = fields ?? {};
+  const errors = [];
+  const fail = (code, field, message) => {
+    if (!errors.some((error) => error.field === field)) errors.push({ code, field, message });
+  };
+  const has = (key) => !partial || Object.hasOwn(input, key);
+  const clean = {};
+  if (has('title')) {
+    clean.title = cleanName(input.title);
+    if (!clean.title) fail('name-empty', 'title', 'Введите название');
+    else if (clean.title.length > TEMPLATE_TITLE_MAX) fail('name-long', 'title', `Не длиннее ${TEMPLATE_TITLE_MAX} знаков`);
+  }
+  if (has('day')) {
+    clean.day = input.day;
+    if (!Number.isSafeInteger(input.day) || input.day < 1 || input.day > 31) fail('bad-day', 'day', 'Число месяца — от 1 до 31');
+  }
+  if (has('start_month')) {
+    clean.start_month = input.start_month;
+    if (!isMonth(input.start_month)) fail('bad-month', 'start_month', 'Неверный месяц');
+  }
+  if (has('end_month')) {
+    clean.end_month = input.end_month ?? null;
+    if (clean.end_month !== null && !isMonth(clean.end_month)) fail('bad-month', 'end_month', 'Неверный месяц');
+  }
+  const start = Object.hasOwn(clean, 'start_month') ? clean.start_month : stored?.start_month;
+  const end = Object.hasOwn(clean, 'end_month') ? clean.end_month : stored?.end_month ?? null;
+  if (isMonth(start) && isMonth(end) && end < start) fail('bad-month', 'end_month', '«По месяц» — не раньше «С месяца»');
+  if (has('amount_fixed')) {
+    clean.amount_fixed = input.amount_fixed;
+    if (typeof input.amount_fixed !== 'boolean') fail('invalid', 'amount_fixed', 'Выберите: сумма точная или примерная');
+  }
+  if (partial && Object.hasOwn(input, 'active')) {
+    clean.active = input.active;
+    if (typeof input.active !== 'boolean') fail('invalid', 'active', 'Неверное значение');
+  }
+  if (has('draft')) clean.draft = checkTemplateDraft(input.draft, refs, fail);
+  // The amount follows «точная / примерная»: checked when either of them is set.
+  if (has('draft') || has('amount_fixed')) {
+    const draft = Object.hasOwn(clean, 'draft') ? clean.draft : stored?.draft;
+    const fixed = Object.hasOwn(clean, 'amount_fixed') ? clean.amount_fixed : stored?.amount_fixed ?? true;
+    const amount = draft?.amount ?? null;
+    const ok = fixed ? isPositiveInteger(amount) : amount === null || (Number.isSafeInteger(amount) && amount >= 0);
+    if (draft && !ok) fail('bad-amount', 'amount', 'Введите сумму');
+  }
+  return { ok: errors.length === 0, errors, fields: clean };
+}
+
+// The draft part of checkTemplate. → the draft with every key (templateDraftOf's shape).
+function checkTemplateDraft(draft, refs, fail) {
+  if (!draft || typeof draft !== 'object') {
+    fail('template-kind', 'draft', TEMPLATE_TEXT.kind);
+    return null;
+  }
+  const clean = { ...templateDraftOf(draft), note: String(draft.note ?? '').trim() };
+  if (!TEMPLATE_KINDS.has(draft.kind) || draft.debt) fail('template-kind', 'draft', TEMPLATE_TEXT.kind);
+  if (!CODES.has(clean.currency)) fail('bad-currency', 'currency', 'Неизвестная валюта');
+  const walletOf = (id) => (id ? refs.walletById?.get(id) ?? null : null);
+  const wallet = walletOf(clean.wallet_id);
+  if (!clean.wallet_id) fail('need-wallet', 'wallet', draft.kind === 'move' ? 'Выберите, откуда' : 'Выберите кошелёк');
+  else if (!wallet) fail('not-found', 'wallet', MESSAGES.notFound);
+  else if (wallet.kind === 'car') fail('template-car', 'wallet', TEMPLATE_TEXT.car);
+  if (draft.kind === 'move') {
+    const to = walletOf(clean.to_wallet_id);
+    if (!clean.to_wallet_id) fail('need-to-wallet', 'to_wallet', 'Выберите, куда');
+    else if (!to) fail('not-found', 'to_wallet', MESSAGES.notFound);
+    else if (to.kind === 'car') fail('template-car', 'to_wallet', TEMPLATE_TEXT.car);
+    if (!CODES.has(clean.to_currency)) fail('bad-currency', 'to_currency', 'Неизвестная валюта');
+  } else if (TEMPLATE_KINDS.has(draft.kind)) {
+    const category = clean.category_id ? refs.categoryById?.get(clean.category_id) ?? null : null;
+    if (!clean.category_id) fail('need-category', 'category', 'Выберите категорию');
+    else if (!category) fail('not-found', 'category', MESSAGES.notFound);
+    else if (category.kind !== draft.kind) fail('wrong-category', 'category', 'Категория не подходит к записи');
+    else if (TEMPLATE_SERVICE.has(category.code)) fail('service-category', 'category', 'Эту категорию приложение ставит само');
+  }
+  if (clean.note.length > LIMITS.note) fail('long-note', 'note', `Заметка — не длиннее ${LIMITS.note} знаков`);
+  return clean;
+}
+
+// Refs of the rows a template draft points at (inside the writer's transaction).
+async function templateRefs(draft) {
+  const wallets = (await db.wallets.bulkGet(idList(draft?.wallet_id, draft?.to_wallet_id))).filter(Boolean);
+  const categories = (await db.categories.bulkGet(idList(draft?.category_id))).filter(Boolean);
+  return makeRefs({ wallets, categories });
+}
+
+async function liveTemplate(id) {
+  const template = id ? await db.templates.get(id) : null;
+  if (!template) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+  if (template.deleted_at) throw new LedgerError(MESSAGES.templateDeleted, { code: 'deleted' });
+  return template;
+}
+
+// The live records paying a template (any month), by the [template_id+period] index.
+async function templatePayments(templateId) {
+  const rows = await db.records.where('[template_id+period]').between([templateId, Dexie.minKey], [templateId, Dexie.maxKey], true, true).toArray();
+  return rows.filter(isLive);
+}
+
+const announced = (result) => Boolean(result?.before);
+
+// «Повторять каждый месяц» (a record's card) and «Новый регулярный» (the form). fields:
+// title, day, draft, amount_fixed, start_month, end_month (checkTemplate). A new row,
+// active, nothing skipped. linkRecordId: that record (live, not a payment yet, its draft
+// a template's) becomes the payment of its own month in the same transaction. Audit of
+// both. → { template, linked: { before, after } | null }
+export async function addTemplate(fields, { linkRecordId = null } = {}) {
+  return write(TEMPLATE_TABLES, async () => {
+    const { errors, fields: clean } = checkTemplate(fields, { refs: await templateRefs(fields?.draft) });
+    if (errors.length) throw firstError(errors);
+    let record = null;
+    if (linkRecordId) {
+      record = await liveRecord(linkRecordId);
+      if (record.template_id) throw new LedgerError(TEMPLATE_TEXT.linked, { code: 'invalid', field: 'template' });
+      if (record.debt) throw new LedgerError(TEMPLATE_TEXT.kind, { code: 'template-kind', field: 'draft' });
+      const draft = templateDraftOf(record);
+      const own = checkTemplate({ draft }, { refs: await templateRefs(draft), partial: true, stored: { amount_fixed: true } });
+      if (!own.ok) throw firstError(own.errors);
+    }
+    const template = await insertRow('templates', {
+      title: clean.title,
+      day: clean.day,
+      draft: clean.draft,
+      amount_fixed: clean.amount_fixed,
+      start_month: clean.start_month,
+      end_month: clean.end_month,
+      active: true,
+      skipped: [],
+      deleted_at: null,
+      import_ref: null,
+    });
+    const linked = record
+      ? { before: record, after: await updateRow('records', record.id, { template_id: template.id, period: record.date.slice(0, 7) }) }
+      : null;
+    return { template, linked };
+  }, ({ linked }) => (linked ? [linked.after.id] : []), { always: true });
+}
+
+// «Отменить» of addTemplate: the row is deleted (it existed seconds; audit 'undo') and the
+// linked record goes back to linked.before. A record paying the template meanwhile, or
+// the linked record changed since → 'stale', nothing changes. Gone already → nothing.
+export async function undoAddTemplate({ template = null, linked = null } = {}) {
+  let ids = [];
+  return write(TEMPLATE_UNDO_TABLES, async () => {
+    await checkStarted();
+    const current = template?.id ? await db.templates.get(template.id) : null;
+    if (current && (await templatePayments(current.id)).some((row) => row.id !== linked?.after?.id)) {
+      throw new LedgerError(TEMPLATE_TEXT.stale, { code: 'stale' });
+    }
+    const record = linked ? await db.records.get(linked.after.id) : null;
+    if (linked && current && !sameRow(record, linked.after)) throw new LedgerError(MESSAGES.undoStale, { code: 'stale' });
+    if (!current) return null;
+    await db.templates.delete(current.id);
+    await writeAudit('templates', current.id, 'undo', current, null);
+    if (linked) {
+      await db.records.put(linked.before);
+      await writeAudit('records', linked.before.id, 'undo', record, linked.before);
+      ids = [linked.before.id];
+    }
+    return null;
+  }, () => ids, { always: true });
+}
+
+// A template's own fields (TEMPLATE_FIELDS; the partial check of checkTemplate). Nothing
+// changed → before: null. → { template, before }
+export async function updateTemplate(id, changes = {}) {
+  const unknown = Object.keys(changes ?? {}).filter((key) => !TEMPLATE_FIELDS.includes(key));
+  if (unknown.length) throw new LedgerError('Это поле здесь не меняется', { code: 'invalid', field: unknown[0] });
+  return write(TEMPLATE_TABLES, async () => {
+    const current = await liveTemplate(id);
+    const refs = Object.hasOwn(changes, 'draft') ? await templateRefs(changes.draft) : makeRefs();
+    const { errors, fields } = checkTemplate(changes, { refs, partial: true, stored: current });
+    if (errors.length) throw firstError(errors);
+    const diff = Object.fromEntries(Object.entries(fields).filter(([field, value]) => !sameValue(value, current[field])));
+    if (!Object.keys(diff).length) return { template: current, before: null };
+    return { template: await updateRow('templates', id, diff), before: current };
+  }, () => [], { always: announced });
+}
+
+// «Отменить» of updateTemplate, a skip, an unskip, a reason, a delete or a restore:
+// `before` comes back exactly (audit 'undo') if the stored row is still `after`, else
+// 'stale' and nothing changes. → template
+export async function undoTemplate(before, { after = null } = {}) {
+  return write(TEMPLATE_UNDO_TABLES, async () => {
+    await checkStarted();
+    const current = before?.id ? await db.templates.get(before.id) : null;
+    if (!current || (after && !sameRow(current, after))) throw new LedgerError(TEMPLATE_TEXT.stale, { code: 'stale' });
+    await db.templates.put(before);
+    await writeAudit('templates', before.id, 'undo', current, before);
+    return before;
+  }, () => [], { always: true });
+}
+
+// «Удалить» of a template: soft (deleted_at); its payments keep template_id. Deleted
+// already → before: null. → { template, before }
+export async function deleteTemplate(id) {
+  return write(TEMPLATE_TABLES, async () => {
+    const current = id ? await db.templates.get(id) : null;
+    if (!current) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+    if (current.deleted_at) return { template: current, before: null };
+    return { template: await updateRow('templates', id, { deleted_at: nowIso() }, 'delete'), before: current };
+  }, () => [], { always: announced });
+}
+
+// The draft ids that still exist (a deleted template does not keep a directory row from
+// being deleted, dict.whereUsed): gone ones become null, gone tags drop out.
+async function liveDraft(draft) {
+  if (!draft || typeof draft !== 'object') return draft;
+  const next = { ...draft };
+  const keep = async (key, table) => {
+    if (next[key] && !(await db.table(table).get(next[key]))) next[key] = null;
+  };
+  for (const key of ['wallet_id', 'to_wallet_id', 'car_id']) await keep(key, 'wallets');
+  await keep('category_id', 'categories');
+  await keep('purpose_id', 'purposes');
+  await keep('party_id', 'parties');
+  await keep('object_id', 'objects');
+  if (Array.isArray(next.tag_ids)) next.tag_ids = (await db.tags.bulkGet(next.tag_ids)).filter(Boolean).map((row) => row.id);
+  return next;
+}
+
+// Back from deleted (the toast «Отменить» goes through undoTemplate; this is the plain
+// «Вернуть»): deleted_at null, the draft's gone ids null. Live already → before: null.
+// → { template, before }
+export async function restoreTemplate(id) {
+  return write(TEMPLATE_TABLES, async () => {
+    const current = id ? await db.templates.get(id) : null;
+    if (!current) throw new LedgerError(MESSAGES.notFound, { code: 'not-found' });
+    if (!current.deleted_at) return { template: current, before: null };
+    const draft = await liveDraft(current.draft);
+    const changes = sameValue(draft, current.draft) ? { deleted_at: null } : { deleted_at: null, draft };
+    return { template: await updateRow('templates', id, changes, 'restore'), before: current };
+  }, () => [], { always: announced });
+}
+
+function checkPeriodArg(period) {
+  if (!isMonth(period)) throw new LedgerError(MESSAGES.templateMonth, { code: 'template', field: 'period' });
+}
+
+function checkReason(reason) {
+  const text = cleanName(reason ?? '');
+  if (text.length > SKIP_REASON_MAX) throw new LedgerError(`Не длиннее ${SKIP_REASON_MAX} знаков`, { code: 'name-long', field: 'reason' });
+  return text;
+}
+
+const skippedOf = (template) => (Array.isArray(template.skipped) ? template.skipped : []);
+const byPeriod = (a, b) => (a.period < b.period ? -1 : a.period > b.period ? 1 : 0);
+
+// «Пропустить» a month (SPEC §7.7): one entry per period, the reason optional (≤ 80).
+// Skipped already → before: null. → { template, before }
+export async function skipPeriod(id, period, reason = '') {
+  checkPeriodArg(period);
+  const text = checkReason(reason);
+  return write(TEMPLATE_TABLES, async () => {
+    const current = await liveTemplate(id);
+    const skipped = skippedOf(current);
+    if (skipped.some((entry) => entry.period === period)) return { template: current, before: null };
+    const next = [...skipped, { period, reason: text }].sort(byPeriod);
+    return { template: await updateRow('templates', id, { skipped: next }, 'skip'), before: current };
+  }, () => [], { always: announced });
+}
+
+// «Вернуть» a skipped month. Not skipped → before: null. → { template, before }
+export async function unskipPeriod(id, period) {
+  checkPeriodArg(period);
+  return write(TEMPLATE_TABLES, async () => {
+    const current = await liveTemplate(id);
+    const skipped = skippedOf(current);
+    if (!skipped.some((entry) => entry.period === period)) return { template: current, before: null };
+    const next = skipped.filter((entry) => entry.period !== period);
+    return { template: await updateRow('templates', id, { skipped: next }, 'unskip'), before: current };
+  }, () => [], { always: announced });
+}
+
+// «Причина» of a skipped month (≤ 80, empty allowed). Not skipped → 'not-found'; the same
+// reason → before: null. → { template, before }
+export async function setSkipReason(id, period, reason = '') {
+  checkPeriodArg(period);
+  const text = checkReason(reason);
+  return write(TEMPLATE_TABLES, async () => {
+    const current = await liveTemplate(id);
+    const skipped = skippedOf(current);
+    const entry = skipped.find((item) => item.period === period);
+    if (!entry) throw new LedgerError(TEMPLATE_TEXT.notSkipped, { code: 'not-found', field: 'period' });
+    if ((entry.reason ?? '') === text) return { template: current, before: null };
+    const next = skipped.map((item) => (item.period === period ? { ...item, reason: text } : item));
+    return { template: await updateRow('templates', id, { skipped: next }, 'skip-reason'), before: current };
+  }, () => [], { always: announced });
 }
 
 // Rates (SPEC §4.3) ---------------------------------------------------------------

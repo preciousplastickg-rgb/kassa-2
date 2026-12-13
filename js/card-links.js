@@ -1,7 +1,7 @@
 // Where a tap on a wallet, a person, a party or a loan leads (stage-5 plan §5.1, decision
 // D1): their cards, with the bottom tab of the stack passed on. A person (not «Шеф») →
-// /person; a money wallet and «Шеф» (kind person, boss) → /wallet; a car → its records as
-// in stage 3 (no car card before stage 6). And the date and «за что» words the home rows,
+// /person; a money wallet and «Шеф» (kind person, boss) → /wallet; a car → /car (stage-6
+// plan §4.5); a template → /template. And the date and «за что» words the home rows,
 // the cards and the form share (§5.3). Pure: no DOM, no database.
 import { toParams } from './journal-query.js';
 import { formatDate } from './money.js';
@@ -32,11 +32,11 @@ export function recordsHref(filter, tab = null) {
   return `#/records?${params.toString()}`;
 }
 
-// The card of a wallet row (or its records for a car). wallet: the row of refs.walletById.
+// The card of a wallet row (a car → the car card). wallet: the row of refs.walletById.
 export function walletHref(wallet, tab = 'home') {
   const t = TABS.has(tab) ? tab : 'home';
   if (!wallet?.id) return rootOf(t);
-  if (wallet.kind === 'car') return recordsHref({ wallet: wallet.id }, t);
+  if (wallet.kind === 'car') return carHref(wallet.id, t);
   const route = wallet.kind === 'person' && !wallet.boss ? '/person' : '/wallet';
   return `#${route}?${query([['id', wallet.id], ['tab', t]])}`;
 }
@@ -47,6 +47,16 @@ export function partyHref(id, tab = 'home') {
 
 export function loanHref(id, tab = 'more') {
   return `#/loan?${query([['id', id], ['tab', TABS.has(tab) ? tab : 'more']])}`;
+}
+
+// The car card (stage-6 plan §4.5, §5.4): id = the car wallet's id.
+export function carHref(id, tab = 'home') {
+  return `#/car?${query([['id', id], ['tab', TABS.has(tab) ? tab : 'home']])}`;
+}
+
+// The template card («Регулярные», stage-6 plan §4.5, §5.5).
+export function templateHref(id, tab = 'more') {
+  return `#/template?${query([['id', id], ['tab', TABS.has(tab) ? tab : 'more']])}`;
 }
 
 export function reconcileHref(walletId, tab = 'home') {
@@ -63,11 +73,11 @@ export function newHref(pairs) {
 // The path navigate() takes from one of the hrefs above.
 export const pathOf = (href) => href.replace(/^#/, '');
 
-// «Карточка ›» of a directory entry sheet (dir-list.js): wallets (not cars), people
-// («Шеф» → the wallet card) and parties, with tab=more. Other rows → null.
+// «Карточка ›» of a directory entry sheet (dir-list.js): wallets, cars (the car card, stage
+// 6), people («Шеф» → the wallet card) and parties, with tab=more. Other rows → null.
 export function entryCardPath(table, row) {
   if (!row?.id) return null;
-  if (table === 'wallets') return row.kind === 'car' ? null : pathOf(walletHref(row, 'more'));
+  if (table === 'wallets') return pathOf(walletHref(row, 'more'));
   if (table === 'parties') return pathOf(partyHref(row.id, 'more'));
   return null;
 }

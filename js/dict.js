@@ -329,8 +329,14 @@ export async function renameEntry(table, id, text, { carTitle } = {}) {
   });
 }
 
+// The car card's own fields edited in the car window / card (stage-6 plan §3.4), with
+// their limits after cleanName; receipt_rate, received_date, buyer_id follow the receipt
+// (ledger.js syncCar).
+const CAR_TEXT_LIMITS = { apartment: 20, plate_vin: 40, location: 60 };
+const CAR_KEYS = new Set(['title', ...Object.keys(CAR_TEXT_LIMITS)]);
+
 const EDITABLE = {
-  wallets: ['currency', 'note', 'title'],
+  wallets: ['currency', 'note', 'title', ...Object.keys(CAR_TEXT_LIMITS)],
   parties: ['phone', 'note'],
   objects: ['note'],
   categories: ['short', 'object_rule', 'party_required'],
@@ -338,11 +344,13 @@ const EDITABLE = {
   tags: [],
 };
 
-// Other fields of a row: wallets { currency, note, title }, parties { phone, note },
-// objects { note }, categories { short, object_rule, party_required }, purposes { unit }.
-// Locked categories keep their rules ('protected'). title — only of a car: «Полное
-// название» of its card (≤ 80, empty → the name), unique as carTitleTwin says
-// ('title-taken').
+// Other fields of a row: wallets { currency, note, title, apartment, plate_vin, location },
+// parties { phone, note }, objects { note }, categories { short, object_rule,
+// party_required }, purposes { unit }. Locked categories keep their rules ('protected').
+// title — only of a car: «Полное название» of its card (≤ 80, empty → the name), unique
+// as carTitleTwin says ('title-taken'). apartment (≤ 20), plate_vin (≤ 40), location
+// (≤ 60) — only of a car (stage 6): «Квартира», «VIN / номер», «Где стоит» of its card,
+// empty → ''. The car keys go into row.car in one updateRow.
 export async function updateEntry(table, id, changes = {}) {
   checkTable(table);
   const keys = Object.keys(changes);
@@ -378,12 +386,18 @@ export async function updateEntry(table, id, changes = {}) {
         clean.title = title || row.name; // an empty title means the name itself
         const twin = carTitleTwin(await scopeRows('wallets', { kind: 'car' }), clean.title, row);
         if (twin) throw new LedgerError(carTitleTakenText(twin), { code: 'title-taken', field: key, details: { row: twin } });
+      } else if (key in CAR_TEXT_LIMITS) {
+        if (!isCar(table, row)) throw new LedgerError('Это поле здесь не меняется', { code: 'invalid', field: key });
+        clean[key] = checkText(cleanName(String(value ?? '')), CAR_TEXT_LIMITS[key], key);
       }
     }
-    const stored = (key) => (key === 'title' ? row.car?.title ?? null : row[key]);
+    // A car field never set (null) is the same as an empty one.
+    const stored = (key) => (CAR_KEYS.has(key) ? row.car?.[key] ?? (key === 'title' ? null : '') : row[key]);
     if (keys.every((key) => clean[key] === stored(key))) return row;
-    const { title, ...fields } = clean;
-    if ('title' in clean) fields.car = { ...(row.car ?? newCarCard(row.name, null)), title };
+    const fields = {};
+    const card = {};
+    for (const [key, value] of Object.entries(clean)) (CAR_KEYS.has(key) ? card : fields)[key] = value;
+    if (Object.keys(card).length) fields.car = { ...(row.car ?? newCarCard(row.name, null)), ...card };
     return updateRow(table, id, fields);
   });
 }
@@ -445,8 +459,10 @@ async function recordKeys(field, ids) {
   return lists.flat();
 }
 
+// A deleted template (stage 6, deleted_at) uses nothing: the user no longer sees it, and
+// restoreTemplate drops the ids that are gone.
 function templateUses(template, test) {
-  return test(template.draft ?? {});
+  return !template.deleted_at && test(template.draft ?? {});
 }
 
 // Every reference to a directory row, deleted records included. Car cards count as

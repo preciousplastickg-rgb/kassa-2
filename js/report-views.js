@@ -8,14 +8,15 @@
 // line's measure (pivot.js lineMeasure); start, openings and end are walletFlows of the
 // company-side wallets (the side flatten uses: not «Шеф», not a car; an unknown id is the
 // company's). So per currency start + openings + Σ lines = end exactly (`check`).
+import { carMoneyAll, carStates, heldTotal } from './cars.js';
 import {
   allocatePayments, companyMoney, openingCategoryIds, splitKey, supplierState, walletFlows,
 } from './debts.js';
 import { partyLabel } from './describe.js';
 import { loanStates } from './loans.js';
-import { CURRENCIES, RATE_ONE, addDays, rateOn, toKgs, todayIso } from './money.js';
+import { CURRENCIES, RATE_ONE, addDays, latestRate, rateOn, toKgs, todayIso } from './money.js';
 import { debtRows } from './overview.js';
-import { lineMeasure, pivot } from './pivot.js';
+import { lineMeasure, matchRow, pivot } from './pivot.js';
 
 const CURRENCY_ORDER = new Map(CURRENCIES.map((currency, index) => [currency.code, index]));
 const currencyRank = (code) => CURRENCY_ORDER.get(code) ?? CURRENCIES.length;
@@ -190,6 +191,8 @@ function settleOf(record) {
 // «На конец» of a period that has not ended (to null or ≥ today) is «на сегодня» (decision
 // D16): asOf = until = today. Boss and people: walletFlows start / end; people with a
 // minus only. Rows with all numbers 0 are left out. ≈ сом by the rate on the period end.
+// Stage 6: «Нам должны» has the contractor rows of cars (overview.debtRows type 'car') from
+// cars.carStates over the records up to the period end, as every other row there.
 // → { suppliers: [{ party_id, currency, start, taken, paid, end, end_kgs, overdue, next_due,
 //       open: [{ debt_id, date, due_date, left, object_id, purpose_id, overdue }] }],
 //     loans: [{ loan_id, party_id, currency, start, received, returned, end, accrued, interest_paid,
@@ -307,8 +310,10 @@ export function debtsView(view, { from = null, to = null, today = todayIso() } =
       || currencyRank(a.currency) - currencyRank(b.currency);
   });
 
+  const cars = carStates(whole ? live : upTo, refs, rateDate);
   const rows = debtRows({
-    suppliers: states, loans: endStates.values(), boss: bossEnd, people: peopleEnd, refs, rateDate, today: rateDate,
+    suppliers: states, loans: endStates.values(), boss: bossEnd, people: peopleEnd, cars: [...cars.values()], refs, rateDate,
+    today: rateDate,
   });
   const missing = [...new Set([...rows.weOweTotal.missing, ...rows.owedToUsTotal.missing])]
     .sort((a, b) => currencyRank(a) - currencyRank(b));
@@ -324,5 +329,72 @@ export function debtsView(view, { from = null, to = null, today = todayIso() } =
       weOweKgs: rows.weOweTotal.kgs, owedToUsKgs: rows.owedToUsTotal.kgs, missing,
       weOweMissing: byRank(rows.weOweTotal.missing), owedToUsMissing: byRank(rows.owedToUsTotal.missing),
     },
+  };
+}
+
+// ---- Stage 6: «Отчёты → Машины» (plan §4.6) ------------------------------------------------
+
+const SECTION_KEYS = ['held', 'transferred', 'done', 'none'];
+const sectionOf = (status) => (status === 'closed' || status === 'sold' ? 'done' : status);
+const byCarName = (a, b) => byText(a.name, b.name) || byText(a.car_id, b.car_id);
+const laterFirst = (a, b) => byDate(b, a);
+
+// SPEC §6.5 «Машины»: the registry on `today`. view needs rows and cars (js/store.js getView({ rows:
+// true, cars: true, today })). sections, always all four in this order (an empty one has rows []):
+// 'held' (days_held desc), 'transferred' (transfer_date asc), 'done' = closed + sold (the latest
+// record date first), 'none' (by name); an archived car only when its balance ≠ 0 or it has records.
+// Each row is the CarState with difference_kgs and costs_kgs (cars.carMoneyAll: pivot, all time).
+// totals: held_kgs (cars.heldTotal: receipt rate, else the last rate), owed_kgs (the contractors:
+// balance of transferred cars by the last rate on today), difference_kgs (pivot of «Разница по
+// бартеру» over all rows — what recordsHref({ purpose }) lists), costs_kgs (pivot of every car's
+// «Расходы на машину»), held_missing / owed_missing (currencies without a rate); missing = both.
+// → { sections: [{ key, rows }], totals: { held_kgs, owed_kgs, difference_kgs, costs_kgs, held_missing,
+//     owed_missing }, missing }
+export function carsView(view, { today = todayIso() } = {}) {
+  const refs = view.refs;
+  const states = view.cars ?? carStates(view.live, refs, today);
+  const money = carMoneyAll(view);
+  const sections = new Map(SECTION_KEYS.map((key) => [key, []]));
+  const shown = [];
+  for (const state of states.values()) {
+    if (state.archived && state.balance === 0 && state.record_count === 0) continue;
+    const row = { ...state, ...(money.get(state.car_id) ?? { difference_kgs: 0, costs_kgs: 0 }) };
+    shown.push(row);
+    sections.get(sectionOf(state.status))?.push(row);
+  }
+  sections.get('held').sort((a, b) => (b.days_held ?? -1) - (a.days_held ?? -1) || byCarName(a, b));
+  sections.get('transferred').sort((a, b) => byDate(a.transfer_date, b.transfer_date) || byCarName(a, b));
+  sections.get('done').sort((a, b) => laterFirst(a.last_date, b.last_date) || byCarName(a, b));
+  sections.get('none').sort(byCarName);
+
+  const held = heldTotal(shown, refs, today);
+  let owed = 0;
+  const owedMissing = [];
+  for (const row of sections.get('transferred')) {
+    if (!(row.balance > 0)) continue;
+    const rate = row.currency === 'KGS' ? RATE_ONE : latestRate(refs.rates, row.currency, today)?.rate ?? null;
+    if (rate === null) {
+      if (!owedMissing.includes(row.currency)) owedMissing.push(row.currency);
+    } else {
+      owed += toKgs(row.balance, rate);
+    }
+  }
+  owedMissing.sort((a, b) => currencyRank(a) - currencyRank(b));
+
+  const diffId = refs.purposeByCode.get('barter_difference')?.id ?? null;
+  const carBarter = refs.categoryByCode.out.get('car_barter')?.id ?? null;
+  const isCar = (id) => refs.walletById.get(id)?.kind === 'car';
+  const ofCar = (row) => Boolean(row.car_id) || isCar(row.wallet_id) || isCar(row.to_wallet_id);
+  const difference = diffId === null ? 0 : pivot(view.rows, { filter: { purpose: diffId }, measure: 'cost_kgs' }).total;
+  const costs = carBarter === null ? 0 : pivot(view.rows, {
+    filter: (row) => ofCar(row) && matchRow(row, { category: carBarter }) && (diffId === null || row.purpose_id !== diffId),
+    measure: 'cost_kgs',
+  }).total;
+  return {
+    sections: SECTION_KEYS.map((key) => ({ key, rows: sections.get(key) })),
+    totals: {
+      held_kgs: held.kgs, owed_kgs: owed, difference_kgs: difference, costs_kgs: costs, held_missing: held.missing, owed_missing: owedMissing,
+    },
+    missing: [...new Set([...held.missing, ...owedMissing])].sort((a, b) => currencyRank(a) - currencyRank(b)),
   };
 }

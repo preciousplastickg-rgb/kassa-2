@@ -20,8 +20,10 @@ const NONE_ALLOWED = new Set(['object', 'party', 'category', 'tag', 'purpose', '
 // Order of the keys in a written address (stable, so the same state gives the same URL).
 const ORDER = [
   'period', 'object', 'party', 'category', 'tag', 'kind', 'flow', 'wallet', 'currency', 'purpose', 'car', 'debt', 'noobject', 'nopurpose',
-  'loan', 'line', 'q', 'tab',
+  'loan', 'line', 'notpurpose', 'measure', 'q', 'tab',
 ];
+// A list opened from a number of a car card (stage 6, review spec-6): its foot is that measure.
+const MEASURES = new Set(['cost']);
 const MAX_QUERY = 100;
 
 const isId = (value) => typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
@@ -50,6 +52,10 @@ export function parseQuery(params, today = todayIso()) {
   for (const [key, field] of FLAG_KEYS) if (read.get(key) === '1') filter[field] = true;
   const line = read.get('line');
   if (isMoneyLine(line)) filter.line = line;
+  const notPurpose = read.get('notpurpose');
+  if (isId(notPurpose)) filter.notPurpose = notPurpose;
+  const measure = read.get('measure');
+  if (MEASURES.has(measure)) filter.measure = measure;
   const q = (read.get('q') ?? '').trim().slice(0, MAX_QUERY);
   const tab = TABS.has(read.get('tab')) ? read.get('tab') : null;
   return { period, filter, q, tab };
@@ -70,6 +76,8 @@ export function toParams({ period = null, filter = {}, q = '', tab = null } = {}
   if (CURRENCY_CODES.has(filter?.currency)) values.currency = filter.currency;
   for (const [key, field] of FLAG_KEYS) if (filter?.[field] === true) values[key] = '1';
   if (isMoneyLine(filter?.line)) values.line = filter.line;
+  if (isId(filter?.notPurpose)) values.notpurpose = filter.notPurpose;
+  if (MEASURES.has(filter?.measure)) values.measure = filter.measure;
   const text = String(q ?? '').trim().slice(0, MAX_QUERY);
   if (text) values.q = text;
   if (TABS.has(tab)) values.tab = tab;
@@ -129,12 +137,14 @@ export function newestRows(rows) {
 // newest first (newestRows). The rows are matched once (matchRow) and every sum is a
 // pivot over them (invariant 9). records: the records of the list, a payment split by
 // FIFO once (its matching parts decide whether it is in and how much it adds).
-// → { matched, records, dayIn, dayOut, inByCurrency, outByCurrency, debt, lineByCurrency }
+// → { matched, records, dayIn, dayOut, inByCurrency, outByCurrency, debt, lineByCurrency, cost }
 //   dayIn / dayOut: by date × currency of in_kgs / out_kgs (their totals are the period's);
 //   inByCurrency / outByCurrency: in_amount / out_amount by currency; debt: cost_kgs of «в долг»;
 //   lineByCurrency (filter.line set, else null): the «Деньги» line's value by currency
 //   (pivot.lineByCurrency, signed: приход +, расход −) — the number the list was opened from
-//   (a repay row counts only its principal under `repay`, its interest under out:<Проценты…>).
+//   (a repay row counts only its principal under `repay`, its interest under out:<Проценты…>);
+//   cost (filter.measure 'cost', else null): the rows' «Затраты» (cost_kgs) — the car card's
+//   «Разница по бартеру» / «Расходы на машину» the list was opened from.
 export function journalList(rows, { period, filter = {} }, today = todayIso()) {
   const range = periodRange(period, today);
   const spec = { ...filter, from: range.from, to: range.to };
@@ -155,6 +165,7 @@ export function journalList(rows, { period, filter = {} }, today = todayIso()) {
     debt: pivot(matched, { filter: (row) => row.debt === 'credit', measure: 'cost_kgs' }),
     // «Начальные остатки» need every row (the balance before an opening), with the list's filter.
     lineByCurrency: !filter?.line ? null : filter.line === 'openings' ? lineByCurrency(rows, 'openings', spec) : lineByCurrency(matched, filter.line),
+    cost: filter?.measure === 'cost' ? pivot(matched, { measure: 'cost_kgs' }) : null,
   };
 }
 

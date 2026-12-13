@@ -1,8 +1,9 @@
 // Russian words for records (stage-3 plan 4.4): labels, titles, amounts, the save
 // toast, row lines, day titles, filter titles and the lines of «История». Pure: refs is
 // a Refs object of js/refs.js; nothing here reads or writes the database.
-import { currencyInfo, formatDate, formatDayMonth, formatMoney, formatRate, parseAmount, todayIso } from './money.js';
-import { shortName } from './names.js';
+import { isCarReceipt } from './car-math.js';
+import { currencyInfo, formatDate, formatDayMonth, formatMoney, formatRate, monthName, parseAmount, todayIso } from './money.js';
+import { cleanName, shortName } from './names.js';
 
 const NBSP = ' ';
 const LEGAL_FORM = /^(осоо|ооо|ип|оао|зао|общество с ограниченной ответственностью|индивидуальный предприниматель)\s+/i;
@@ -43,14 +44,24 @@ function moveLabel(record, refs) {
   return 'Перевод';
 }
 
+// The receipt of a car by its shape (stage-6 plan §2), deleted or not: an `in` on a car
+// wallet, category car_income, no «за что» (car-math.js isCarReceipt adds «live»).
+const isReceiptShape = (record, refs) => isCarReceipt({ ...record, deleted_at: null }, refs);
+
 // «Расход», «В долг», «Оплата долга», «Возврат займа», «Приход», «Возврат аванса», «Заём»,
 // «Шеф дал», «Вернули шефу», «Выдано», «Вернули остаток», «Обмен», «Перевод»,
-// «Начальный остаток», «Корректировка» (the category codes opening / adjustment win).
+// «Начальный остаток», «Корректировка» (the category codes opening / adjustment win);
+// records of a car (stage 6): «Получили машину» (its receipt), «Из машины» (an out from
+// it), «Деньги за машину» (a move from it).
 export function kindLabel(record, refs) {
   const code = categoryOf(refs, record)?.code;
   if (code === 'opening') return 'Начальный остаток';
   if (code === 'adjustment') return 'Корректировка';
   if (record.debt && DEBT_LABELS[record.debt]) return DEBT_LABELS[record.debt];
+  const fromCar = isCar(walletOf(refs, record.wallet_id));
+  if (fromCar && record.kind === 'in' && isReceiptShape(record, refs)) return 'Получили машину';
+  if (fromCar && record.kind === 'out') return 'Из машины';
+  if (fromCar && record.kind === 'move') return 'Деньги за машину';
   if (record.kind === 'move') return moveLabel(record, refs);
   return record.kind === 'in' ? 'Приход' : 'Расход';
 }
@@ -116,12 +127,15 @@ export function toastText(record, refs) {
 // debt) not from a car; an income «От бухгалтерии», «Возврат от поставщика», «Прочий
 // приход» or a category added by the user; a move without a car; a pay, refund, borrow
 // or repay not from a car (stage 5; a borrow with «Заём», the others without a service
-// category). false: «Начальный остаток», «Корректировка», other service categories and
-// records of cars (stage 6).
+// category); records of a car the car modes hold (stage 6): its receipt (imported ones
+// too), a plain out from it, a move from it to a wallet that is not a car. false:
+// «Начальный остаток», «Корректировка», other service categories, an `in` into a car that
+// is not its receipt (an imported «Доход при продаже»), moves into a car or car → car
+// (import only) and debts on a car.
 export function canEditInForm(record, refs) {
   if (!record) return false;
   const wallet = walletOf(refs, record.wallet_id);
-  if (isCar(wallet)) return false;
+  if (isCar(wallet)) return carRecordInForm(record, refs);
   if (DEBT_KINDS[record.debt]) {
     if (record.kind !== DEBT_KINDS[record.debt] || record.car_id) return false;
     const code = categoryOf(refs, record)?.code;
@@ -132,6 +146,20 @@ export function canEditInForm(record, refs) {
   if (!category || category.kind !== record.kind || SERVICE_CODES.has(category.code)) return false;
   if (record.kind === 'in') return !category.code || IN_FORM_CODES.has(category.code);
   return record.kind === 'out' && (record.debt === null || record.debt === undefined || record.debt === 'credit');
+}
+
+// A record on a car wallet (canEditInForm above): the receipt, a plain out, a move to a
+// wallet that is not a car. Openings, corrections and debts stay out.
+function carRecordInForm(record, refs) {
+  if (record.debt) return false;
+  if (record.kind === 'in') return isReceiptShape(record, refs);
+  if (record.kind === 'move') {
+    const to = walletOf(refs, record.to_wallet_id);
+    return Boolean(record.to_wallet_id) && !isCar(to) && record.to_wallet_id !== record.wallet_id;
+  }
+  if (record.kind !== 'out') return false;
+  const category = categoryOf(refs, record);
+  return Boolean(category) && category.kind === 'out' && !SERVICE_CODES.has(category.code);
 }
 
 const WEEKDAYS = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
@@ -260,7 +288,46 @@ export const FIELD_NAMES = Object.freeze({
   interest: 'в т. ч. проценты',
   loan_id: 'Заём',
   due_date: 'Отдать до',
+  template_id: 'Регулярный',
+  period: 'За месяц',
 });
+
+// Names of the car card's fields in the history of a car (`wallets.car`, stage 6).
+export const CAR_FIELD_NAMES = Object.freeze({
+  location: 'Где стоит',
+  apartment: 'Квартира',
+  plate_vin: 'VIN / номер',
+  receipt_rate: 'Курс получения',
+  received_date: 'Дата получения',
+  buyer_id: 'Покупатель',
+});
+
+// A month 'YYYY-MM' in words: «декабрь 2026» (for «за декабрь 2026»), «Декабрь 2026».
+export function monthLabel(period) {
+  const text = String(period ?? '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(text)) return '';
+  return `${monthName(text)} ${text.slice(0, 4)}`;
+}
+
+export function monthTitle(period) {
+  const label = monthLabel(period);
+  return label ? label.charAt(0).toUpperCase() + label.slice(1) : '';
+}
+
+const TEMPLATE_TITLE_MAX = 60;
+
+// The title a template made from a record starts with (stage-6 plan §3.5): «за что», else
+// кто (without the legal form), else the category's name; a «Выдать» without any of them
+// — the person (or the wallet) it goes to. Cut to 60 characters.
+export function templateTitle(record, refs) {
+  if (!record) return '';
+  const purpose = record.purpose_id ? refs?.purposeById?.get(record.purpose_id)?.name : null;
+  const party = record.party_id ? refs?.partyById?.get(record.party_id)?.name : null;
+  const category = categoryOf(refs, record);
+  const to = record.kind === 'move' ? walletOf(refs, record.to_wallet_id)?.name : null;
+  const title = cleanName(purpose || (party ? partyLabel(party) : '') || category?.name || to || kindLabel(record, refs));
+  return title.slice(0, TEMPLATE_TITLE_MAX).trim();
+}
 
 const BISHKEK_OFFSET_MS = 6 * 3600 * 1000; // Kyrgyzstan: UTC+6 all year, no daylight saving time
 
@@ -347,8 +414,39 @@ function fieldChange(field, before, after, refs, lostNames) {
   } else if (field === 'qty') text = `${qtyText(from)} → ${qtyText(to)}`;
   else if (field === 'note') text = `${quoted(from)} → ${quoted(to)}`;
   else if (REF_MAPS[field]) text = `${nameOf(refs, lostNames, REF_MAPS[field], from)} → ${nameOf(refs, lostNames, REF_MAPS[field], to)}`;
+  else if (field === 'template_id') text = `${templateName(refs, from)} → ${templateName(refs, to)}`;
+  else if (field === 'period') text = `${monthLabel(from) || EMPTY} → ${monthLabel(to) || EMPTY}`;
   else text = `${from ?? EMPTY} → ${to ?? EMPTY}`;
   return `${label} ${text}`;
+}
+
+// A template's title in «История» (refs.templateById, stage 6); an unknown one — «регулярный».
+function templateName(refs, id) {
+  if (!id) return EMPTY;
+  const title = refs?.templateById?.get(id)?.title;
+  return title ? quoted(title) : 'регулярный';
+}
+
+// «Где стоит «—» → «У шефа»; Курс получения 87,50 → 88,00» — the car card fields that
+// differ between two versions of a car wallet (its currency too).
+export function carChangesText(before, after, refs) {
+  const parts = [];
+  if ((before?.currency ?? null) !== (after?.currency ?? null)) {
+    parts.push(`Валюта ${before?.currency ? symbolOf(before.currency) : EMPTY} → ${after?.currency ? symbolOf(after.currency) : EMPTY}`);
+  }
+  const card = (row) => row?.car ?? {};
+  for (const [field, label] of Object.entries(CAR_FIELD_NAMES)) {
+    const from = card(before)[field] ?? null;
+    const to = card(after)[field] ?? null;
+    if ((from || null) === (to || null)) continue;
+    let text;
+    if (field === 'receipt_rate') text = `${from ? formatRate(from) : EMPTY} → ${to ? formatRate(to) : EMPTY}`;
+    else if (field === 'received_date') text = `${from ? formatDate(from) : EMPTY} → ${to ? formatDate(to) : EMPTY}`;
+    else if (field === 'buyer_id') text = `${nameOf(refs, null, 'partyById', from)} → ${nameOf(refs, null, 'partyById', to)}`;
+    else text = `${quoted(from)} → ${quoted(to)}`;
+    parts.push(`${label} ${text}`);
+  }
+  return parts.join('; ');
 }
 
 // «В сомах» of a сом record is its «Сумма» again: it is left out there.
@@ -367,12 +465,21 @@ function changesText(before, after, refs, lostNames) {
 
 // One line of «История» for an audit row of a record: «07.12.2026 14:05 · Записана»,
 // «… · Изменена: Сумма 120 000 → 125 000 сом; Заметка — → «М300»», «… · Удалена · Дубль»,
-// «… · Возвращена», «… · Объединение: Кому и от кого «Бетон М-300» → «Бетон»», «… · Правка отменена».
+// «… · Возвращена», «… · Объединение: Кому и от кого «Бетон М-300» → «Бетон»», «… · Правка отменена»,
+// «… · По курсу получения: Курс 87,00 → 87,50; В сомах …» (a car's receipt re-priced it, stage 6).
+// An audit row of a car wallet (stage 6): «… · Изменена: Где стоит «—» → «У шефа»».
 // lostNames: id → name of rows that are gone from the directories (merged away).
 export function historyText(audit, refs, lostNames = new Map()) {
   const stamp = formatStamp(audit.at ?? audit.created_at);
   let what;
-  if (audit.action === 'create') what = 'Записана';
+  if (audit.table === 'wallets' && audit.action !== 'create') {
+    const changes = carChangesText(audit.before, audit.after, refs);
+    what = audit.action === 'undo' ? 'Правка отменена' : changes ? `Изменена: ${changes}` : 'Изменена';
+  } else if (audit.action === 'create') what = 'Записана';
+  else if (audit.action === 'car-rate') {
+    const changes = changesText(audit.before, audit.after, refs, lostNames);
+    what = changes ? `По курсу получения: ${changes}` : 'По курсу получения';
+  }
   else if (audit.action === 'delete') what = audit.after?.delete_reason ? `Удалена · ${audit.after.delete_reason}` : 'Удалена';
   else if (audit.action === 'restore') what = 'Возвращена';
   else if (audit.action === 'undo') what = 'Правка отменена';
@@ -387,7 +494,8 @@ export function historyText(audit, refs, lostNames = new Map()) {
 }
 
 // Line 2 of a record row: «№ 512 · М-банк · Фундамент» (number, the wallet or «в долг»,
-// tag names). A move names its wallets in the title already.
+// tag names). A move names its wallets in the title already. The payment of a template
+// (stage 6) says so before the tags: «№ 512 · М-банк · регулярный · Фундамент».
 export function rowSubText(record, refs) {
   const parts = [`№ ${record.number}`];
   if (record.kind !== 'move') {
@@ -397,6 +505,7 @@ export function rowSubText(record, refs) {
       if (wallet) parts.push(wallet.name);
     }
   }
+  if (record.template_id) parts.push('регулярный');
   const tags = (record.tag_ids ?? []).map((id) => refs?.tagById?.get(id)?.name).filter(Boolean);
   if (tags.length) parts.push(tags.join(', '));
   return parts.join(' · ');

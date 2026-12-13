@@ -1,7 +1,8 @@
 // Ещё (SPEC §6.5, stage 2 plan 2.3): directories, rates, backup, settings that apply at
 // once, «Удалить все данные» (on demo data «Начать со своими данными») and the version.
 // Items of later stages («Займы», «Регулярные», …) appear with their stage; «Машины» of
-// «Справочники» since 0.4.4 (SPEC §8.3 «Машины в справочниках»).
+// «Справочники» since 0.4.4 (SPEC §8.3 «Машины в справочниках»); stage 6 «Регулярные» and
+// «Машины» (the registry) beside «Займы».
 import { uncheckedMinuses } from '../check-dot.js';
 import { getSettings } from '../db.js';
 import { updateSettings } from '../ledger.js';
@@ -69,6 +70,14 @@ export function renderMore({ view, isCurrent }) {
   const danger = el('div', { class: 'more-danger', hidden: true });
   const imported = el('span', { class: 'row-sub', 'data-testid': 'more-import-date', hidden: true });
   const loansOpen = el('span', { class: 'row-sub', 'data-testid': 'more-loans-open', hidden: true });
+  // «Регулярные» (stage 6) always — a new regular payment is added there (SPEC §7.7), like
+  // «Займы»; «Машины» once the store says there are car wallets; «к оплате: 2» / «у компании: 3»
+  // under them.
+  const dueCount = el('span', { class: 'row-sub', 'data-testid': 'more-templates-due', hidden: true });
+  const heldCount = el('span', { class: 'row-sub', 'data-testid': 'more-cars-held', hidden: true });
+  const templatesRow = link('Регулярные', '#/templates', 'more-templates', ['calendar', 'orange'], dueCount);
+  const carsRow = link('Машины', '#/cars', 'more-cars-registry', ['car', 'teal'], heldCount);
+  carsRow.hidden = true;
 
   // Values and the danger row appear once the settings are read (a few ms): no
   // «не указана» flashing before the company name.
@@ -133,13 +142,14 @@ export function renderMore({ view, isCurrent }) {
       link('Метки', '#/dir/tags', 'more-tags', ['tag', 'brown']),
     ]),
     // «Займы» (stage 5, plan §5.5): always here; «2 открытых» under it when there are.
-    menu(null, [link('Займы', '#/loans', 'more-loans', ['bank', 'purple'], loansOpen)]),
+    menu(null, [link('Займы', '#/loans', 'more-loans', ['bank', 'purple'], loansOpen), templatesRow, carsRow]),
     menu(null, [link('Курсы', '#/rates', 'more-rates', ['rate', 'green'])]),
     backupCard,
     menu('Настройки', [
       action('Компания', 'more-company', ['briefcase', 'gray'], editCompany, { value: company }),
       action('Тема', 'more-theme', ['list', 'gray', MOON], editTheme, { value: theme }),
       action('Кнопка «+»', 'more-plus-side', ['plus', 'green'], editSide, { value: side }),
+      link('Главная', '#/home-blocks', 'more-home-blocks', ['list', 'blue', 'M4 11.5L12 5l8 6.5 M6 10v10h12V10 M10 20v-5h4v5']),
     ]),
     danger,
     el('p', { class: 'version more-version' }, `Версия ${APP_VERSION}`),
@@ -164,6 +174,18 @@ export function renderMore({ view, isCurrent }) {
     if (!isCurrent() || !open) return;
     loansOpen.textContent = `${open} ${pluralRu(open, ['открытый', 'открытых', 'открытых'])}`;
     loansOpen.hidden = false;
+  }).catch(showError);
+
+  getView({ due: true, cars: true }).then((data) => {
+    if (!isCurrent()) return;
+    const due = data.due?.length ?? 0;
+    dueCount.textContent = due > 0 ? `к оплате: ${due}` : '';
+    dueCount.hidden = due === 0;
+    const cars = [...(data.cars?.values() ?? [])];
+    const held = cars.filter((state) => state.status === 'held').length;
+    carsRow.hidden = cars.length === 0;
+    heldCount.textContent = held > 0 ? `у компании: ${held}` : '';
+    heldCount.hidden = held === 0;
   }).catch(showError);
 
   // «Проверить» (SPEC §7.2) is the first card, only while something is unchecked.

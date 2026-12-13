@@ -4,7 +4,8 @@
 // its 88 px button stays open, else the row goes back. One row open at a time; a tap
 // elsewhere, a scroll or another swipe closes it. A touch that starts within 24 px of the
 // left edge is not taken (it is the screen's back / tab swipe, js/ui/swipe.js), neither
-// is a gesture that starts vertical (scroll first). Touch events like js/ui/swipe.js:
+// is a gesture that starts vertical (scroll first), nor a swipe of a closed row the way it
+// has no action (playbook ux.md: that is the screen's swipe). Touch events like js/ui/swipe.js:
 // touchstart passive, touchmove { passive: false } with preventDefault only after capture.
 import { el } from './dom.js';
 
@@ -71,14 +72,19 @@ function actionButton(spec, side) {
 }
 
 // row: the div that holds the record row button (its first child). left / right:
-// { label, action /* data-action */, tone: 'danger' | 'accent', run } or null — no action
-// that way: the row does not move that way. → { close() }
-export function attachSwipeRow(row, { left = null, right = null } = {}) {
+// { label, action /* data-action */, tone: 'danger' | 'accent' | 'warn', run } or null — no
+// action that way: the row does not move that way, and data-swipe-row ('left' | 'right' |
+// 'both') tells js/ui/swipe.js to leave that way to the screen (back, the next tab).
+// full: false (stage-6 plan §5.3, Q14 — «Пропустить» of «К оплате») keeps the row open at
+// the action width past 45 % instead of running the action: it runs only on a tap of the
+// action, and that tap slides the row out like a full swipe — the action running at once,
+// not after the slide. → { close() }
+export function attachSwipeRow(row, { left = null, right = null, full = true } = {}) {
   install();
   if (openRow && !openRow.row.isConnected) openRow = null;
   const front = row.firstElementChild;
   row.classList.add('swipe-row');
-  row.setAttribute('data-swipe-row', '');
+  row.setAttribute('data-swipe-row', left && right ? 'both' : left ? 'left' : right ? 'right' : 'none');
   const leftButton = left && actionButton(left, 'right');
   const rightButton = right && actionButton(right, 'left');
   row.append(...[leftButton, rightButton].filter(Boolean));
@@ -147,6 +153,9 @@ export function attachSwipeRow(row, { left = null, right = null } = {}) {
     busy = true;
     const width = row.clientWidth || 360;
     if (side === 'left') await settle(-width);
+    // A tap of a full: false action: the row slides out while the action runs, so the list
+    // can redraw without it before the slide ends (stage-6 plan §6: skip → row gone < 200 ms).
+    else if (side === 'out') settle(-width);
     else settle(0, { animate: false });
     if (openRow === handle) openRow = null;
     let failed = true;
@@ -218,10 +227,10 @@ export function attachSwipeRow(row, { left = null, right = null } = {}) {
     row.classList.remove('dragging');
     lastSwipe = performance.now();
     const x = offset;
-    const full = current.width * FULL_SHARE;
-    if (!cancelled && x < 0 && left && -x > full) {
+    const fullAt = full ? current.width * FULL_SHARE : Infinity;
+    if (!cancelled && x < 0 && left && -x > fullAt) {
       runAction(left, 'left');
-    } else if (!cancelled && x > 0 && right && x > full) {
+    } else if (!cancelled && x > 0 && right && x > fullAt) {
       runAction(right, 'right');
     } else if (!cancelled && x < 0 && left && -x > OPEN_PX) {
       markOpen();
@@ -250,7 +259,7 @@ export function attachSwipeRow(row, { left = null, right = null } = {}) {
     }
   }, true);
 
-  leftButton?.addEventListener('click', () => runAction(left, 'tap'));
+  leftButton?.addEventListener('click', () => runAction(left, full ? 'tap' : 'out'));
   rightButton?.addEventListener('click', () => runAction(right, 'tap'));
 
   return { close: () => handle.close() };

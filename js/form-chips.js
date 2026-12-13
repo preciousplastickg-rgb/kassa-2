@@ -24,6 +24,29 @@ export function recentKeys(records, keyOf, limit) {
   return keys;
 }
 
+// «Заметка» hints (SPEC §8.2 «Заметка — текст с подсказками из прошлых заметок кто»): the latest
+// distinct non-empty notes of the кто's records (live), by entry (number), newest first; only those
+// that contain the typed text (case-insensitive), never the text already typed. excludeId: the
+// record being edited. → [text] (at most limit)
+export function noteHints(live, partyId, typed = '', { limit = 3, excludeId = null } = {}) {
+  if (!partyId) return [];
+  const needle = String(typed ?? '').trim().toLocaleLowerCase('ru');
+  const rows = (live ?? []).filter((row) => row.party_id === partyId && row.id !== excludeId && !row.deleted_at
+    && String(row.note ?? '').trim()).sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
+  const seen = new Set();
+  const hints = [];
+  for (const row of rows) {
+    const text = String(row.note).trim();
+    const key = text.toLocaleLowerCase('ru');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (key === needle || (needle && !key.includes(needle))) continue;
+    hints.push(text);
+    if (hints.length >= limit) break;
+  }
+  return hints;
+}
+
 // Frequency over the window by entry, then freshness. The newest one always stays
 // in, so the combination just entered can be repeated at once.
 // → [{ key, first, count, record }] (record: the newest record with that key)
@@ -266,7 +289,10 @@ export function formKindOf(record, refs) {
 // (typed.interest; interestTyped: an edit and «Повторить» keep the stored value, a preset's
 // interest follows the date until typed), loan_id, and the «Отдать до» of a credit (an
 // edit only: «Повторить» never copies it, §6.3). Fields the RecordDraft has no place for
-// (template, period, import_ref, deletion) are not taken.
+// (import_ref, deletion) are not taken. Stage 6 (plan §3.1, §5.2): a payment of a template
+// keeps template_id and period in an edit and in a preset («Оплатить»), «Повторить» drops
+// them (only a record that has them gets the keys); a record of a car opens with the car
+// wallet as it is (the form's car modes), the car_id of «Получили машину» too.
 export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate = () => null } = {}) {
   const { kind, source = null } = formKindOf(record, refs);
   const boss = source === BOSS_SOURCE;
@@ -308,7 +334,7 @@ export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate 
     category_id: kind === 'out' && !debtKind ? record.category_id ?? null : null,
     party_id: kind === 'out' || (kind === 'in' && !boss) ? record.party_id ?? null : null,
     object_id: (kind === 'out' || (kind === 'in' && !boss)) && !debtKind ? record.object_id ?? null : null,
-    car_id: kind === 'out' && !debtKind ? record.car_id ?? null : null,
+    car_id: (kind === 'out' || (kind === 'in' && !boss)) && !debtKind ? record.car_id ?? null : null,
     purpose_id: (kind === 'out' || (kind === 'in' && !boss)) && !debtKind ? record.purpose_id ?? null : null,
     tag_ids: (record.tag_ids ?? []).filter(knownTag),
     note: record.note ?? '',
@@ -330,6 +356,7 @@ export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate 
     });
   }
   if (record.debt === 'credit') fields.due_date = mode === 'edit' ? record.due_date ?? null : null;
+  if (mode !== 'repeat' && record.template_id) Object.assign(fields, { template_id: record.template_id, period: record.period ?? null });
   return fields;
 }
 
@@ -345,7 +372,9 @@ export function formFromRecord(record, refs, { mode = 'edit', today, rateOnDate 
 // gave to names typed in it (not yet in the database) → { name }; those go into new_names
 // and their ids become null (saveDraft creates them in the record's transaction). A
 // «за что» typed in the form belongs to the chosen category. Each kind sends only the
-// fields the form shows for it, so an edit keeps the others as they are.
+// fields the form shows for it, so an edit keeps the others as they are. Stage 6: an
+// income sends its car_id («Получили машину»: the car, as its wallet); template_id and
+// period go with the draft only when the form has them (a payment of a template).
 export function buildDraft(form, { pending = new Map(), bossId = null } = {}) {
   const isNew = (id) => typeof id === 'string' && pending.has(id);
   const nameOf = (id) => ({ name: pending.get(id).name });
@@ -406,6 +435,7 @@ export function buildDraft(form, { pending = new Map(), bossId = null } = {}) {
       category_id: form.source ?? null,
       party_id: takeParty(form.party_id),
       object_id: form.object_id ?? null,
+      car_id: form.car_id ?? null,
       purpose_id: takePurpose(form.purpose_id, null),
     };
   } else if (form.kind === 'give') {
@@ -427,6 +457,7 @@ export function buildDraft(form, { pending = new Map(), bossId = null } = {}) {
     };
   }
   if (form.id) draft.id = form.id;
+  if (form.template_id) Object.assign(draft, { template_id: form.template_id, period: form.period ?? null });
   if (Object.keys(names).length) draft.new_names = names;
   return draft;
 }

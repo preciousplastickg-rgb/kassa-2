@@ -107,3 +107,40 @@ a.rp-link:active, button.rp-link:active { background: var(--accent-soft); box-sh
 .rp-debt-kgs { align-self: flex-end; text-align: right; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .rp-open { font-variant-numeric: tabular-nums; }
 .rp-open.rp-overdue { color: var(--danger); }
+
+/* Stage 6 (plan §5.7): «Деньги · Долги · Машины» — the third segment shares the same 240 px
+   (css/app.css .segments-3: three columns, one row at 360 px); hidden while no car is listed. */
+.rp-switch .segment[hidden] { display: none; }
+.rp-period[hidden] { display: none; }
+.rp-asof { margin: -6px 0 -10px; padding: 0 4px; color: var(--ink-2); font-size: 15px; }
+
+/* «Машины»: the registry (js/screens/cars.js) — in «Отчёты» and on «Ещё → Машины». */
+.cr-body, .cars-registry { display: flex; flex-direction: column; gap: 22px; }
+.cr-empty { padding: 0 4px; }
+.cr-totals .rp-total-link { display: inline-flex; align-items: center; text-decoration: none; }
+.cr-total { white-space: normal; overflow-wrap: anywhere; }
+.cr-section > summary.cr-summary { padding: 0 4px; color: var(--ink); font-size: 17px; font-weight: 600; }
+.cr-row .cr-main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cr-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.cr-name { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.cr-amount { flex: none; max-width: 60%; text-align: right; font-weight: 600; font-size: 17px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cr-amount.cr-amount-long { font-size: 15px; }
+.cr-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.cr-rate { flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+.cr-status, .cr-place, .cr-money { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.cr-status { min-width: 0; color: var(--ink); font-size: 14px; }
+.cr-long { color: var(--danger); font-weight: 600; }
+
+/* «Ещё → Настройки → Главная» (js/screens/home-blocks.js, plan §5.7 D16): one line per block —
+   the name (wraps), «Выше», «Ниже» and the switch «Показывать», each at least 44 × 44. */
+.hb-body { display: flex; flex-direction: column; gap: 12px; }
+.hb-head .card-note { padding-right: 2px; }
+.hb-row { display: flex; align-items: center; gap: 2px; min-height: 54px; padding: 4px 0; border-top: 1px solid var(--line); }
+.rows .hb-row:first-child { border-top: 0; }
+.hb-name { flex: 1 1 auto; min-width: 0; margin-right: 4px; }
+.hb-off .hb-name { color: var(--ink-2); }
+.hb-move { flex: none; min-width: var(--tap); min-height: var(--tap); padding: 0 6px; color: var(--accent-text); font-size: 15px; font-weight: 500; }
+.hb-move:disabled { color: var(--ink-3); opacity: 1; }
+.hb-move:active:not(:disabled) { opacity: .5; }
+.hb-toggle { flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 59px; min-height: var(--tap); padding-left: 8px; }
+.hb-note { padding: 0 4px; font-size: 13px; }

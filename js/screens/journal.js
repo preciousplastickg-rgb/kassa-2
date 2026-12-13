@@ -555,7 +555,7 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     }, { root: view, rootMargin: '0px 0px 900px 0px' })
     : { observe() {}, unobserve() {}, disconnect() {} };
 
-  function totalsCard({ dayIn, dayOut, inByCurrency, outByCurrency, debt, count, lineByCurrency }) {
+  function totalsCard({ dayIn, dayOut, inByCurrency, outByCurrency, debt, count, lineByCurrency, cost }) {
     // Each total opens what it is made of (playbook principle 9): it narrows the journal to
     // those rows, through the same filter as the «Фильтры» sheet. A list opened from a
     // number keeps its filters (D19): there the totals are plain lines.
@@ -569,7 +569,8 @@ function renderRecordList({ view, params, isCurrent }, { nested }) {
     return el('section', { class: 'card jr-totals', 'data-testid': 'journal-totals' },
       el('ul', { class: 'rows' },
         // A «Деньги» line's list (stage-5 plan §4.7): one plain line equal to the tapped number.
-        ...(lineByCurrency ? [line('total-line', moneyLineLabel(state.filter.line, refsNow()) || 'Итого', CURRENCIES
+        // A car card's «Разница по бартеру» / «Расходы на машину» (stage 6): their «Затраты».
+        ...(cost ? [line('total-cost', 'Затраты', formatMoney(cost.total, 'KGS'), null)] : lineByCurrency ? [line('total-line', moneyLineLabel(state.filter.line, refsNow()) || 'Итого', CURRENCIES
           .filter((currency) => lineByCurrency.has(currency.code))
           .map((currency) => formatMoney(lineByCurrency.get(currency.code), currency.code, { signed: true })).join(' · ') || formatMoney(0, 'KGS'), null)] : [
           line('total-in', 'Приход', currencyLine(inByCurrency.byCol, dayIn.total), dayIn.total !== 0 && state.filter.flow !== 'in' && { flow: 'in' }),

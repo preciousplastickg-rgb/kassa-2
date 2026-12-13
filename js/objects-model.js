@@ -93,6 +93,24 @@ export function objectsTab(view, month, today) {
   return { active, office, done };
 }
 
+// SPEC §6.1 block 6 «Объекты · декабрь» (stage-6 plan §4.5): the n objects (any status, «Общее»
+// too; «Офис» is a category, not an object) with the largest costs of `month` ('YYYY-MM', up to
+// today), cost > 0 only, by cost desc, then name. more: how many other objects had costs that
+// month. Costs by pivot over view.rows (the objectsTab rule), never summed by hand.
+// → { month, rows: [{ id, name, month_kgs }], more }
+export function homeObjects(view, month, today, n = 3) {
+  const { rows, refs } = view;
+  const { from, to } = periodRange(month, today);
+  const list = [];
+  for (const [id, cell] of pivot(rows, { rows: 'object', filter: { from, to }, measure: COST }).byRow) {
+    const object = id === null ? null : refs.objectById.get(id);
+    if (!object || !(cell.total > 0)) continue;
+    list.push({ id, name: objectName(object), month_kgs: cell.total });
+  }
+  list.sort((a, b) => b.month_kgs - a.month_kgs || byName(a, b) || String(a.id).localeCompare(String(b.id)));
+  return { month, rows: list.slice(0, n), more: Math.max(0, list.length - n) };
+}
+
 // «За что» under a FilterSpec: named ones by cost (non-zero), then «Без „за что“» (the
 // noPurpose filter, the same one its link opens). → [{ id | 'none', name, category, cost_kgs }]
 function purposesUnder(rows, refs, base) {

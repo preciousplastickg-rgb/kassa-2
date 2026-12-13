@@ -2,8 +2,9 @@
 // flatten turns live records into FlatRows with their measures, pivot adds them up,
 // matchRow is the one filter. Pure: no database, no DOM. Refs come in as a parameter
 // (js/refs.js makeRefs); nothing of ledger.js is imported. Money through money.js.
+import { carMoveKgs } from './car-math.js';
 import { allocatePayments, principalOf, splitKey, walletFlows } from './debts.js';
-import { addDays, commissionKgs, formatDate, monthName, monthOf, rateOn, splitKgs, toKgs } from './money.js';
+import { addDays, commissionKgs, formatDate, monthName, monthOf, splitKgs } from './money.js';
 import { isIsoDate } from './settings-rules.js';
 
 const isLive = (record) => !record.deleted_at;
@@ -217,19 +218,21 @@ function moveRow(record, refs, row) {
     row.out_amount = amount;
     row.out_currency = record.currency;
     row.money_lines = ['car_out'];
-  } else if (fromSide === 'car' && toSide === 'company') {
-    // Money for a car (SPEC §4.4 получено_kgs, разница_по_бартеру, §7.8).
+  } else if (fromSide === 'car' && (toSide === 'company' || toSide === 'boss')) {
+    // Money for a car (SPEC §4.4 получено_kgs, разница_по_бартеру, §7.8): one rule with the
+    // ledger's stored amount_kgs and the form's live line (js/car-math.js). Into «Шеф» the
+    // money is the boss's (no company line, as «Шеф» everywhere); the difference stays a
+    // cost of the car's object whatever the destination.
     const car = refs.walletById.get(record.wallet_id)?.car ?? null;
-    const receiptRate = car?.receipt_rate ?? record.rate;
-    let received;
-    if (toCurrency === 'KGS') received = toAmount;
-    else if (toCurrency === record.currency) received = toKgs(toAmount, receiptRate);
-    else received = toKgs(toAmount, rateOn(refs.rates, toCurrency, record.date)?.rate ?? record.to_rate ?? 0);
-    const difference = car?.legacy ? 0 : toKgs(amount, receiptRate) - received;
-    row.in_kgs = received;
-    row.in_amount = toAmount;
-    row.in_currency = toCurrency;
-    row.money_lines = ['car_in'];
+    const { received_kgs: received, difference_kgs: difference } = carMoveKgs(record, car, refs);
+    if (toSide === 'company') {
+      row.in_kgs = received;
+      row.in_amount = toAmount;
+      row.in_currency = toCurrency;
+      row.money_lines = ['car_in'];
+    } else {
+      row.nomove_kgs = received;
+    }
     row.cost_kgs = difference;
     row.paid_kgs = difference;
     if (car?.object_id) row.object_id = car.object_id;
@@ -468,6 +471,7 @@ export function matchRow(row, filter) {
   if (given(f.wallet) && row.wallet_id !== f.wallet && row.to_wallet_id !== f.wallet) return false;
   if (given(f.currency) && row.currency !== f.currency && row.to_currency !== f.currency) return false;
   if (given(f.purpose) && !sameOrNone(f.purpose, row.purpose_id)) return false;
+  if (given(f.notPurpose) && row.purpose_id === f.notPurpose) return false;
   if (given(f.car)) {
     if (f.car === 'none' ? row.car_id != null : row.car_id !== f.car && row.wallet_id !== f.car && row.to_wallet_id !== f.car) return false;
   }

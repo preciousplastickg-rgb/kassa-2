@@ -10,15 +10,17 @@
 // category ids, not enumerable): debts.balanceAt(records, …) and the other balance
 // functions of debts.js apply the opening rule (SPEC §4.4) to them without refs.
 import { DATA_REPLACED } from './app-events.js';
+import { carStates } from './cars.js';
 import { onRecordsChanged } from './changes.js';
 import { db } from './db.js';
 import { allocatePayments, balances, openingCategoryIds } from './debts.js';
 import { todayIso } from './money.js';
 import { debtBase, debtOverview } from './overview.js';
 import { flatten } from './pivot.js';
+import { dueList, paidPeriods } from './recurring.js';
 import { makeRefs } from './refs.js';
 
-const REF_TABLES = ['wallets', 'categories', 'purposes', 'parties', 'objects', 'tags', 'loans', 'rates'];
+const REF_TABLES = ['wallets', 'categories', 'purposes', 'parties', 'objects', 'tags', 'loans', 'rates', 'templates'];
 const BATCH_LIMIT = 200; // more changed ids than this: merge and sort instead of splicing
 
 let records = null; // every record, by number asc; a new array after every applied change
@@ -130,7 +132,10 @@ export async function getRefs() {
 }
 
 function freshMemo(at, list) {
-  return { gen: at, records: list, live: null, balances: null, allocation: null, rows: null, debtKey: null, debtBase: null };
+  return {
+    gen: at, records: list, live: null, balances: null, allocation: null, rows: null, debtKey: null, debtBase: null,
+    paid: null, dueKey: null, due: null, carsKey: null, cars: null,
+  };
 }
 
 // Loans change accrued interest without any record change (addLoan / updateLoan / deleteLoan
@@ -143,14 +148,45 @@ function loansStamp(refs) {
   return stamp;
 }
 
-// → { records, live, refs, balances, generation, allocation?, rows?, debts? } — live (not
-// deleted), balances (debts.balances of live) memoized per generation; allocation and rows
-// (flatten of live with the refs of the moment) only with rows: true, memoized per generation
+// Stage 6 (plan §4.4): template and car-card writes send recordsChanged([]) or nothing — the
+// generation stays — so «К оплате» and the car states follow these stamps of the rows they read.
+// Templates: every field dueList reads (two writes in one millisecond keep updated_at).
+const TEMPLATE_FIELDS = ['id', 'updated_at', 'deleted_at', 'active', 'day', 'start_month', 'end_month', 'title', 'amount_fixed'];
+export function templatesStamp(refs) {
+  let stamp = '';
+  for (const template of refs.templateById?.values() ?? []) {
+    const draft = template.draft ?? {};
+    const skipped = Array.isArray(template.skipped) ? template.skipped : [];
+    stamp += `${TEMPLATE_FIELDS.map((field) => template[field] ?? '').join(':')}:${draft.amount ?? ''}:${draft.currency ?? ''}:`
+      + `${skipped.length}:${skipped.map((item) => item?.period ?? '').join(',')};`;
+  }
+  return stamp;
+}
+
+// Car wallets: id, name, updated_at, currency, archived and the whole card (receipt sync, «Где
+// стоит»); plus the codes carStates reads (the receipt category, the difference purpose).
+export function carsStamp(refs) {
+  let stamp = `${refs.categoryByCode?.in?.get('car_income')?.id ?? ''}|${refs.purposeByCode?.get('barter_difference')?.id ?? ''}|`;
+  for (const wallet of refs.wallets) {
+    if (wallet.kind !== 'car') continue;
+    stamp += `${wallet.id}:${wallet.name ?? ''}:${wallet.updated_at ?? ''}:${wallet.currency ?? ''}:${wallet.archived ? 1 : 0}:`
+      + `${JSON.stringify(wallet.car ?? null)};`;
+  }
+  return stamp;
+}
+
+// → { records, live, refs, balances, generation, allocation?, rows?, debts?, cars?, due?, paid? } —
+// live (not deleted), balances (debts.balances of live) memoized per generation; allocation and
+// rows (flatten of live with the refs of the moment) only with rows: true, memoized per generation
 // too. debts: true (stage 5) adds allocation (without flatten: the home must not pay for the
 // rows) and debts = overview.debtOverview on `today`; its record-derived part (supplier and
 // loan states) is memoized per (generation, today, loans stamp), the rows and totals are
 // assembled per call (a new rate or a renamed party shows at once).
-export async function getView({ rows = false, debts = false, today = todayIso() } = {}) {
+// Stage 6 (plan §4.4): cars: true adds cars = cars.carStates(live, refs, today) (Map car_id →
+// CarState), memoized per (generation, today, carsStamp); debts: true implies it (the contractor
+// rows of «Нам должны»). due: true adds paid = recurring.paidPeriods(live) (per generation) and
+// due = recurring.dueList(refs.templates, live, today, { paid }) (per generation, today, templatesStamp).
+export async function getView({ rows = false, debts = false, cars = false, due = false, today = todayIso() } = {}) {
   const list = await getRecords();
   const at = gen;
   const refs = await getRefs();
@@ -168,6 +204,24 @@ export async function getView({ rows = false, debts = false, today = todayIso() 
   if (rows) {
     target.rows ??= flatten(target.live, refs, { allocation: target.allocation });
     view.rows = target.rows;
+  }
+  if (cars || debts) {
+    const key = `${today}|${carsStamp(refs)}`;
+    if (target.carsKey !== key) {
+      target.cars = carStates(target.live, refs, today);
+      target.carsKey = key;
+    }
+    view.cars = target.cars;
+  }
+  if (due) {
+    target.paid ??= paidPeriods(target.live);
+    view.paid = target.paid;
+    const key = `${today}|${templatesStamp(refs)}`;
+    if (target.dueKey !== key) {
+      target.due = dueList(refs.templates, target.live, today, { paid: target.paid });
+      target.dueKey = key;
+    }
+    view.due = target.due;
   }
   if (debts) {
     const key = `${today}|${loansStamp(refs)}`;

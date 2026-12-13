@@ -6,7 +6,10 @@
 // «По записям» and «Разница» use the same words, never a bare minus; a money wallet has no
 // sign. «+ валюта», «Заметка», «Записать корректировку» (ledger.addAdjustments: one
 // «Корректировка» per currency with a difference), then back to the card and «Корректировка
-// записана · Отменить». Cars are not reconciled before stage 6 (→ «Не найдено»).
+// записана · Отменить».
+// A car (stage 6, SPEC §7.3 «Сверить остаток машины», plan §5.7, decision D11): one row in the
+// car's currency titled «Остаток машины» («Долг подрядчика» while the car is handed over), no
+// «+ валюта», no sign; the «Корректировка» goes at the receipt rate (ledger.addAdjustments).
 import { rootOf, tabOf } from '../card-links.js';
 import { toParams } from '../journal-query.js';
 import { balanceAt, openingCategoryIds } from '../debts.js';
@@ -79,6 +82,8 @@ export function renderReconcile({ view, params, isCurrent }) {
   let data = null;
   let wallet = null;
   let kind = 'money';
+  let car = false;
+  let carTitle = '';
   let own = [];
   let openingIds = null;
   const shown = new Set(); // currencies on screen
@@ -193,7 +198,7 @@ export function renderReconcile({ view, params, isCurrent }) {
     const fact = factOf(currency);
     const factText = entry.typed === null ? 'введите' : formatMoney(Math.abs(parseAmount(entry.typed) ?? 0), currency);
     return el('section', { class: 'card reconcile-row', 'data-testid': 'reconcile-row', 'data-currency': currency },
-      el('div', { class: 'card-head' }, el('h2', {}, currencyTitle(currency))),
+      el('div', { class: 'card-head' }, el('h2', {}, car ? carTitle : currencyTitle(currency))),
       el('ul', { class: 'rows' },
         // «По записям» opens the records it is made of (playbook principle 9).
         el('li', {}, el('a', { class: 'row row-button chevron debt-fact', href: beforeHref(currency), 'data-testid': 'reconcile-before-row' },
@@ -251,7 +256,7 @@ export function renderReconcile({ view, params, isCurrent }) {
         el('span', { class: 'row-title debt-fact-label' }, 'На дату'),
         el('span', { class: 'debt-fact-value' }, `${dateLabel()} ▾`))))),
       ...codes.map(row),
-      shown.size < CURRENCIES.length && el('button', {
+      !car && shown.size < CURRENCIES.length && el('button', {
         class: 'button reconcile-add', type: 'button', 'data-testid': 'reconcile-currency', onClick: () => addCurrency().catch(showError),
       }, '+ валюта'),
       el('section', { class: 'card' }, el('ul', { class: 'rows' },
@@ -268,18 +273,22 @@ export function renderReconcile({ view, params, isCurrent }) {
   }
 
   async function load() {
-    data = await getView({ today });
+    data = await getView({ cars: true, today });
     if (!isCurrent()) return;
     wallet = walletId ? data.refs.walletById.get(walletId) : null;
-    if (!wallet || wallet.kind === 'car') {
+    if (!wallet) {
       notFound();
       return;
     }
-    kind = wallet.boss ? 'boss' : wallet.kind === 'person' ? 'person' : 'money';
+    car = wallet.kind === 'car';
+    // A car reads as a money wallet (no sign chips, «+5 000 сом» differences).
+    kind = car ? 'money' : wallet.boss ? 'boss' : wallet.kind === 'person' ? 'person' : 'money';
+    carTitle = data.cars?.get(walletId)?.status === 'transferred' ? 'Долг подрядчика' : 'Остаток машины';
     title.textContent = `Сверить остаток · ${wallet.name}`;
     openingIds = openingCategoryIds(data.refs);
     own = data.live.filter((record) => record.wallet_id === walletId || record.to_wallet_id === walletId);
-    for (const code of walletCurrencies()) shown.add(code);
+    if (car) shown.add(wallet.currency ?? 'KGS');
+    else for (const code of walletCurrencies()) shown.add(code);
     draw();
   }
 

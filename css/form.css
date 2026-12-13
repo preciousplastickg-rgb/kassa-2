@@ -378,3 +378,67 @@
 .nr-quiet { font-size: 13px; color: var(--ink-2); }
 .nr-due .row-value { font-variant-numeric: tabular-nums; }
 .nr-due.invalid .row-label { color: var(--danger); }
+
+/* Stage 6 (plan §5.2): the template mode's title in place of «Оплачено | В долг» and the date. */
+.nr-date[hidden] { display: none; }
+.nr-title { min-width: 0; margin: 0; font-size: 17px; font-weight: 600; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* «Аренда офиса · за январь 2027»: the month a payment of a regular one is for (and «На машину «…»»
+   of «Расход на машину»).
+   A long title wraps to a second line, the month flows after it; past 2 lines it is cut. */
+.nr-template-line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  margin: 0;
+  padding: 0 4px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 20px;
+  color: var(--ink-2);
+}
+.nr-template-title { font-weight: 600; color: var(--ink); }
+.nr-template-month { white-space: nowrap; }
+
+/* A car mode: «Из машины «…» · остаток …» stands where the wallet and the currencies are. The car's
+   name is never cut: a long one wraps, «· остаток …» drops to the next line whole. */
+.nr-car-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  min-height: var(--chip-h);
+  margin: 0;
+  padding: 0 4px;
+  font-size: 15px;
+  line-height: 20px;
+  color: var(--ink);
+}
+.nr-car-name { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.nr-car-left { flex: none; color: var(--ink-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* The receipt rate is the car's, not typed: a plain line, not a button; it wraps at 360. */
+.nr-rate.fixed {
+  display: block;
+  min-height: 0;
+  margin-top: 4px;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--ink-2);
+  line-height: 20px;
+  white-space: normal;
+  overflow: visible;
+}
+.nr-rate.fixed::before { content: none; }
+.nr-rate.fixed:active { opacity: 1; }
+/* «Получили машину»: the currencies only, the car is chosen above the keypad. */
+.nr-money-row.no-wallet { justify-content: flex-start; }
+/* «Обычно ≈ 2 500 сом» of an approximate regular payment, while the amount is empty. */
+.nr-usual { color: var(--ink-2); }
+
+/* Past notes of the кто under «Заметка» (SPEC §8.2): wrapping chips, a long note cut in its chip. */
+.nr-note-hints { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -4px; }
+.nr-note-hints[hidden] { display: none; }
+.nr-note-hints .chip { max-width: 100%; background: var(--surface); }
