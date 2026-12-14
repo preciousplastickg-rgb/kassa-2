@@ -81,6 +81,8 @@ export function openNameSheet({
       body: el('div', { class: 'name-sheet' }, input, line, save),
     });
     update();
+    // At its place first: a field focused mid-slide pans the iPhone page (sheet.js).
+    sheet.ready();
     input.focus();
     const end = input.value.length;
     try { input.setSelectionRange(end, end); } catch { /* type=tel may refuse selection */ }

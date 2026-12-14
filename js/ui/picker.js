@@ -63,6 +63,8 @@ export function openPicker({
       tall: autofocus,
       body: el('div', { class: 'picker' }, el('div', { class: 'picker-search' }, search, note), list),
     });
+    // With the iPhone keyboard open every picker takes the tall size (css/app.css, data-vv).
+    sheet.node.classList.add('picker-sheet');
 
     function setNote(text = '', error = false) {
       note.textContent = text;
@@ -181,7 +183,12 @@ export function openPicker({
     }
 
     fill();
-    if (autofocus) search.focus();
-    else sheet.node.querySelector('.sheet-panel').focus({ preventScroll: true });
+    if (autofocus) {
+      // At its place first: a field focused mid-slide pans the iPhone page (sheet.js).
+      sheet.ready();
+      search.focus();
+    } else {
+      sheet.node.querySelector('.sheet-panel').focus({ preventScroll: true });
+    }
   });
 }

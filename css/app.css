@@ -559,6 +559,11 @@ li + li > .stale { border-top: 0; }
   max-height: 88dvh;
   background: transparent;
   color: inherit;
+  /* Not scrollable (the browser's dialog has overflow: auto): WebKit scrolled the dialog to
+     the focused panel while it still slid in from below, so every sheet flew above its place
+     and dropped back at the end of the slide (по просьбе пользователя, этап 6). The panel
+     scrolls instead (a long list of options, a sheet on a short or turned screen). */
+  overflow: clip;
 }
 
 .sheet::backdrop { background: rgb(0 0 0 / var(--backdrop, .4)); transition: background .2s; animation: backdrop-in .2s ease-out; }
@@ -571,6 +576,8 @@ li + li > .stale { border-top: 0; }
   background: var(--bg);
   border-radius: 18px 18px 0 0;
   padding: 6px 16px calc(env(safe-area-inset-bottom) + 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   animation: sheet-in .26s cubic-bezier(.2, .8, .2, 1);
 }
 
@@ -591,12 +598,40 @@ html:not([data-keyboard]) .sheet-panel :focus-visible { outline: none; }
 .sheet.tall .picker { flex: 1; }
 .sheet.tall .picker-list { flex: 1; }
 
+/* The system keyboard is open over a sheet (js/ui/sheet.js, по просьбе пользователя, этап 6):
+   the sheet whose field has the focus takes the visible part of the screen, its panel sits
+   at the bottom of it, right above the keyboard, and is never taller than it, so the head
+   and the field stay on the screen. A picker takes the size of a tall one: its top at
+   12dvh, its bottom on the keyboard, the search field stays in place while the results
+   change and the list scrolls between them. Without the keyboard the rules above apply. */
+.sheet[open][data-vv] {
+  inset: var(--vv-top, 0px) 0 auto;
+  height: var(--vv-height, 100dvh);
+  max-height: none;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+/* No home indicator above the keyboard: no room for it under the panel's last row. */
+.sheet[open][data-vv] > .sheet-panel { flex: none; max-height: calc(100% - env(safe-area-inset-top) - 8px); padding-bottom: 12px; }
+.sheet.picker-sheet[open][data-vv] > .sheet-panel { height: min(88dvh, calc(100% - 12dvh)); }
+.sheet.picker-sheet[open][data-vv] .picker { flex: 1; }
+.sheet.picker-sheet[open][data-vv] .picker-list { flex: 1; min-height: 0; }
+/* A turned phone: the keyboard leaves about 150 px — no gap above the picker, the field
+   and a row of results fit. */
+@media (max-height: 500px) {
+  .sheet.picker-sheet[open][data-vv] > .sheet-panel { height: calc(100% - env(safe-area-inset-top) - 8px); }
+}
+
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-right: -10px; }
 .sheet-head h2 { font-size: 18px; font-weight: 700; }
 
 .picker { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
 .picker-search { flex: none; }
 .picker-list { overflow-y: auto; min-height: 240px; margin: 0 -16px; padding: 0 16px; }
+/* A turned phone: the list takes what the panel has — one scroller, the bottom padding kept. */
+@media (max-height: 500px) { .picker-list { min-height: 0; } }
 .picker-group { font-size: 13px; font-weight: 600; color: var(--ink-2); padding: 12px 0 4px; }
 .picker-group:first-child { padding-top: 4px; }
 
