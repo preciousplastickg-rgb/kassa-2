@@ -13,7 +13,7 @@ import {
 import { reconcile } from './import-v17.js';
 
 // Set by any successful import, kept by «Удалить все данные» (D13): the automatic import
-// of 2.0.0 runs once per device (js/legacy-auto.js reads it).
+// of the successor in /stroy-cash/ (dormant) runs once per device (js/legacy-auto.js reads it).
 export const AUTO_DONE_KEY = 'kassa2:legacy-auto-done';
 export const IMPORT_AUDIT_TITLE = 'Импорт из 1.7.0';
 // Display preferences of the current settings that survive the import (D9).
@@ -75,10 +75,10 @@ function exclusive(run) {
 
 // SPEC §11 step 4. `conversion` = { tables, report } of convertV17; backup and mapping are the
 // ones convertV17 got. saveCopy (the share of a copy prepared before the tap) starts before
-// the first await, so iOS still counts the tap. auto: the automatic run of 2.0.0, which
-// stops when another tab has imported meanwhile. → { applied: true } | { applied: false,
-// reason: 'no-copy' | 'not-ok' | 'already' }. A failed snapshot or a failed replace throws,
-// and nothing is replaced.
+// the first await, so iOS still counts the tap. auto: the automatic run of the successor
+// (dormant), which stops when another tab has imported meanwhile. → { applied: true } |
+// { applied: false, reason: 'no-copy' | 'not-ok' | 'already' }. A failed snapshot or a
+// failed replace throws, and nothing is replaced.
 export async function applyImport(conversion, {
   backup, mapping, saveCopy = null, snapshot = writeSnapshot, now = nowIso, auto = false,
 } = {}) {

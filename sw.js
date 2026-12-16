@@ -1,9 +1,9 @@
 // Cache-first service worker. The cache name follows the app version: bump VERSION
 // together with js/version.js on every release, tests/pwa.test.js checks both.
-// Several apps share the github.io origin (1.7.x, the preview, later 2.0.0), so the
+// Several apps share the github.io origin (1.7.x in /stroy-cash/, Kassa 2 in /kassa-2/), so the
 // cache carries the folder it serves and a worker deletes only its own old caches
 // (SPEC §3, CLAUDE.md invariant 13).
-const VERSION = '0.6.1';
+const VERSION = '2.0.0';
 const FOLDER = new URL(self.registration.scope).pathname.split('/').filter(Boolean).pop() ?? 'root';
 const PREFIX = `kassa2-${FOLDER}-`;
 const CACHE = `${PREFIX}${VERSION}`;
@@ -130,7 +130,8 @@ const PRECACHE = [
   'vendor/xlsx.full.min.js',
 ];
 
-// The successor in /stroy-cash/ also clears the caches of the 1.7.x it replaces.
+// The successor in /stroy-cash/ also clears the caches of the 1.7.x it replaces (dormant:
+// Kassa 2 stays in /kassa-2/, SPEC §3; the stage-7 cleanup removes this branch).
 // What follows the prefix must be a whole version (0.1.0, 0.1.0-t1): from /kassa/,
 // kassa2-kassa-2-0.1.0 and kassa2-kassa-2-beta-0.1.0 belong to other folders.
 const OWN_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;

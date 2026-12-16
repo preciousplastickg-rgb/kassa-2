@@ -286,8 +286,8 @@ export function renderImport({ view, params, isCurrent }) {
     else close.removeAttribute('data-action');
   };
   closeOnHead(true);
-  // The automatic run of 2.0.0 cannot be left halfway: no ✕ and no back swipe (app.js reads
-  // [data-hold]) until it is applied or has said what went wrong.
+  // The automatic run of the successor (dormant) cannot be left halfway: no ✕ and no back
+  // swipe (app.js reads [data-hold]) until it is applied or has said what went wrong.
   const hold = (on) => {
     close.hidden = on;
     body.toggleAttribute('data-hold', on);

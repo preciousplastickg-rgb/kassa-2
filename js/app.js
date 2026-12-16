@@ -301,7 +301,8 @@ async function start() {
     leave: (key) => scrolls.set(key, view.scrollTop),
     enter: showRoute,
   });
-  // 2.0.0 in /stroy-cash/ opens on the import of the old base the first time (SPEC §11);
+  // Only the successor in /stroy-cash/ (dormant, SPEC §3) opens on the import of the old
+  // base the first time (SPEC §11);
   // otherwise null keeps the current address.
   firstShow(await autoImportPath(settings));
   ready = true;

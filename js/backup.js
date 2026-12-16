@@ -349,7 +349,8 @@ export async function eraseAllData({ saveCopy = null, keepSnapshots = false } = 
 
 // Every 'kassa2:' key (theme, snooze, first-launch draft, open sections), except the
 // motion switch used by tests and the reduced-motion preference.
-// The import marker stays too (stage-4 D13): erasing 2.0.0 does not import the old base again by itself.
+// The import marker stays too (stage-4 D13): erasing the successor does not import the old
+// base again by itself.
 const KEEP_KEYS = new Set(['kassa2:force-motion', 'kassa2:legacy-auto-done']);
 function clearOwnKeys() {
   try {
